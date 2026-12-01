@@ -78,6 +78,51 @@ describe("burns on finished footage", () => {
     assert.ok(plateLeft[2]! > plateLeft[0]! && plateLeft[2]! > plateLeft[1]!, `plate stayed ${plateLeft.join(",")}`);
   });
 
+  it("paints many cards, later over earlier where they share a span", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "burn-many-"));
+    const plate = path.join(dir, "plate.mp4");
+    await ffmpeg([
+      "-f", "lavfi", "-i", "color=c=0x0000cc:s=80x48:d=1:r=25",
+      "-pix_fmt", "yuv420p", plate,
+    ]);
+    const files = new Map<string, string>([["plate.mp4", plate]]);
+    const burns = [];
+    for (let i = 0; i < 16; i += 1) {
+      const name = `c${i}.png`;
+      const file = path.join(dir, name);
+      await sharp({
+        create: { width: 80, height: 48, channels: 3, background: { r: i * 15, g: 0, b: 0 } },
+      }).png().toFile(file);
+      files.set(name, file);
+      burns.push({ file: name, start: i / 16, end: (i + 1) / 16 });
+    }
+    const over = path.join(dir, "over.png");
+    await sharp({ create: { width: 80, height: 48, channels: 3, background: "#00cc00" } }).png().toFile(over);
+    files.set("over.png", over);
+    burns.push({ file: "over.png", start: 10 / 16, end: 11 / 16 });
+    const built = await buildComposition({
+      composition: parseComposition(JSON.stringify({
+        deliverables: [{
+          id: "credits",
+          filename: "Credits.mp4",
+          kind: "video",
+          audio: "mute",
+          clips: [{ file: "plate.mp4" }],
+          burns,
+        }],
+      })),
+      workDir: path.join(dir, "work"),
+      filesByName: files,
+      ownerId: "run_burn_many",
+    });
+    const at = await frame(built[0]!.absPath, 10.5 / 16, path.join(dir, "at.png"));
+    const color = pixel(at, 80, 40, 24);
+    assert.ok(color[1]! > 140 && color[0]! < 80, `later card ${color.join(",")}`);
+    const earlier = await frame(built[0]!.absPath, 8.5 / 16, path.join(dir, "early.png"));
+    const early = pixel(earlier, 80, 40, 24);
+    assert.ok(early[0]! > 80 && early[1]! < 40, `card 8 ${early.join(",")}`);
+  });
+
   it("rejects a text burn with no size", () => {
     assert.throws(
       () => parseComposition(JSON.stringify({

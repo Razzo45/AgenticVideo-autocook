@@ -74,22 +74,17 @@ export async function burnOntoFootage(opts: {
     }
     layers.push({ png, ...box, start, end });
   }
-  const filter = layers
-    .map((layer, index) => {
-      const over = `b${index}`;
-      const out = index === layers.length - 1 ? "vout" : `v${index}`;
-      const base = index === 0 ? "0:v" : `v${index - 1}`;
-      const enable = `between(t,${layer.start.toFixed(3)},${layer.end.toFixed(3)})`;
-      return `[${index + 1}:v]format=rgba,scale=${layer.w}:${layer.h}[${over}];[${base}][${over}]overlay=x=${layer.x}:y=${layer.y}:enable='${enable}':format=auto[${out}]`;
-    })
-    .join(";");
+  // One ffmpeg graph dies once it has dozens of inputs. Paint the cards into one overlay, then burn that.
+  const fps = probe.fps && probe.fps > 1 ? probe.fps : 24;
+  const overlay = await stackBurns(dir, layers, frameW, frameH, duration, fps);
   fs.mkdirSync(path.dirname(opts.dest), { recursive: true });
   await ffmpeg([
     "-i",
     opts.footage,
-    ...layers.flatMap((layer) => ["-loop", "1", "-i", layer.png]),
+    "-i",
+    overlay,
     "-filter_complex",
-    filter,
+    "[1:v]format=rgba[b];[0:v][b]overlay=format=auto[vout]",
     "-map",
     "[vout]",
     ...(probe.hasAudio ? ["-map", "0:a", "-c:a", "copy"] : ["-an"]),
@@ -101,6 +96,126 @@ export async function burnOntoFootage(opts: {
     duration.toFixed(3),
     opts.dest,
   ]);
+}
+
+type BurnLayer = { png: string; x: number; y: number; w: number; h: number; start: number; end: number };
+
+/** Paint every burn into one alpha movie. Later burns cover earlier ones where their spans overlap. */
+async function stackBurns(
+  dir: string,
+  layers: BurnLayer[],
+  frameW: number,
+  frameH: number,
+  duration: number,
+  fps: number,
+): Promise<string> {
+  const frameCount = Math.max(1, Math.ceil((duration - 1e-6) * fps));
+  const segments: Array<{ png: string; frames: number }> = [];
+  let blank: string | null = null;
+  const blankPng = async (): Promise<string> => {
+    if (!blank) {
+      blank = path.join(dir, "blank.png");
+      await sharp({
+        create: { width: frameW, height: frameH, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } },
+      })
+        .png()
+        .toFile(blank);
+    }
+    return blank;
+  };
+  let frame = 0;
+  while (frame < frameCount) {
+    const active = activeAt(layers, frame / fps);
+    let next = frame + 1;
+    while (next < frameCount && sameLayers(active, activeAt(layers, next / fps))) next += 1;
+    const png = await segmentPng(dir, segments.length, active, frameW, frameH, blankPng);
+    segments.push({ png, frames: next - frame });
+    frame = next;
+  }
+  // One file per frame, linked back at the still for that span. The image reader then
+  // keeps each card on screen for the frames the reply named, without a second graph of inputs.
+  let frameNo = 0;
+  for (const segment of segments) {
+    for (let i = 0; i < segment.frames; i += 1) {
+      const named = path.join(dir, `frame-${String(frameNo).padStart(6, "0")}.png`);
+      frameNo += 1;
+      try {
+        fs.linkSync(segment.png, named);
+      } catch {
+        fs.copyFileSync(segment.png, named);
+      }
+    }
+  }
+  const overlay = path.join(dir, "overlay.mov");
+  await ffmpeg([
+    "-framerate", String(fps),
+    "-start_number", "0",
+    "-i", path.join(dir, "frame-%06d.png"),
+    "-c:v", "qtrle",
+    "-pix_fmt", "argb",
+    overlay,
+  ]);
+  return overlay;
+}
+
+function activeAt(layers: BurnLayer[], t: number): BurnLayer[] {
+  return layers.filter((layer) => t >= layer.start - 1e-4 && t <= layer.end + 1e-4);
+}
+
+function sameLayers(a: BurnLayer[], b: BurnLayer[]): boolean {
+  return a.length === b.length && a.every((layer, index) => layer === b[index]);
+}
+
+async function segmentPng(
+  dir: string,
+  index: number,
+  active: BurnLayer[],
+  frameW: number,
+  frameH: number,
+  blankPng: () => Promise<string>,
+): Promise<string> {
+  if (!active.length) return blankPng();
+  const full = active.length === 1 && active[0]!.x === 0 && active[0]!.y === 0 && active[0]!.w === frameW && active[0]!.h === frameH;
+  const dest = path.join(dir, `seg-${index}.png`);
+  if (full) {
+    fs.copyFileSync(active[0]!.png, dest);
+    return dest;
+  }
+  const inputs: Array<{ input: Buffer; left: number; top: number }> = [];
+  for (const layer of active) {
+    const placed = await clipToFrame(layer, frameW, frameH);
+    if (placed) inputs.push(placed);
+  }
+  if (!inputs.length) return blankPng();
+  await sharp({
+    create: { width: frameW, height: frameH, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } },
+  })
+    .composite(inputs)
+    .png()
+    .toFile(dest);
+  return dest;
+}
+
+/** The part of a burn that sits inside the frame. A box past the edge is clipped, as overlay would clip it. */
+async function clipToFrame(
+  layer: BurnLayer,
+  frameW: number,
+  frameH: number,
+): Promise<{ input: Buffer; left: number; top: number } | null> {
+  const left = Math.max(0, layer.x);
+  const top = Math.max(0, layer.y);
+  const right = Math.min(frameW, layer.x + layer.w);
+  const bottom = Math.min(frameH, layer.y + layer.h);
+  if (right <= left || bottom <= top) return null;
+  const cropLeft = left - layer.x;
+  const cropTop = top - layer.y;
+  const width = right - left;
+  const height = bottom - top;
+  const input =
+    cropLeft === 0 && cropTop === 0 && width === layer.w && height === layer.h
+      ? fs.readFileSync(layer.png)
+      : await sharp(layer.png).extract({ left: cropLeft, top: cropTop, width, height }).png().toBuffer();
+  return { input, left, top };
 }
 
 function burnBox(frameW: number, frameH: number, burn: VideoBurn): { x: number; y: number; w: number; h: number } {
@@ -228,7 +343,10 @@ async function ffmpeg(args: string[]): Promise<void> {
       killSignal: "SIGKILL",
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    throw new Error(`ffmpeg failed: ${message.slice(0, 500)}`);
+    const execErr = err as { message?: string; stderr?: Buffer | string; killed?: boolean; code?: string | number };
+    if (execErr.killed || execErr.code === "ETIMEDOUT") throw new Error("ffmpeg timed out after 600s");
+    const stderr = Buffer.isBuffer(execErr.stderr) ? execErr.stderr.toString("utf8") : String(execErr.stderr ?? "");
+    const detail = stderr.trim() || (err instanceof Error ? err.message : String(err));
+    throw new Error(`ffmpeg failed: ${detail.slice(-500)}`);
   }
 }
