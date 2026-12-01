@@ -26,6 +26,7 @@ import { prepareFonts, substitutionNote } from "./fontFetch";
 import { isStagedMarkupNote } from "./stagedMarkup";
 import { htmlToDocx } from "./docxWrite";
 import { burnOntoFootage } from "./burnVideo";
+import { probeFile } from "./stitch";
 
 const execFileAsync = promisify(execFile);
 const EMU_PER_INCH = 914400;
@@ -114,9 +115,22 @@ const speechSchema = z.object({
   style: z.string().optional(),
 });
 
+const placeSchema = z.object({
+  file: z.string().min(1),
+  /** Where this piece starts in the source file. Default 0. */
+  start_sec: z.number().min(0).optional(),
+  /** Where this piece stops in the source file. Default the end of the file. */
+  end_sec: z.number().positive().optional(),
+  duration_sec: z.number().positive().optional(),
+});
+
 const musicSchema = z.object({
   prompt: z.string().optional(),
   file: z.string().optional(),
+  /** Where a placed music file starts. Default 0. */
+  start_sec: z.number().min(0).optional(),
+  /** Where a placed music file stops. Default the end of the file. */
+  end_sec: z.number().positive().optional(),
   instrumental: z.boolean().optional(),
   duration_sec: z.number().positive().optional(),
   /** Gain on the music in dB (0 = as generated). */
@@ -159,7 +173,7 @@ export const deliverableSchema = z.object({
   /** Gain on the speech in dB when music is mixed under it. */
   speech_level_db: z.number().optional(),
   music: musicSchema.optional(),
-  places: z.array(z.string().min(1)).optional(),
+  places: z.array(z.union([z.string().min(1), placeSchema])).optional(),
 });
 export type CompositionDeliverable = z.infer<typeof deliverableSchema>;
 
@@ -290,11 +304,15 @@ width, height, and duration_sec on the deliverable are the finished file. The pl
 {"file":"<attached image>","start":<seconds>,"end":<seconds>,"x":<percent>,"y":<percent>,"w":<percent>,"h":<percent>}
 start defaults to 0 and end to the end of the footage. x and y default to 0. w and h fill the rest of the frame. Text size is pixels and is required for a text burn. Color default FFFFFF. Align default center. Bold default false. A text burn with no font is drawn in the worker's default face. A still is fitted inside its box. An SVG is drawn, then fitted inside its box, on a transparent page. A burn whose start is after the footage ends is not drawn.
 
-kind "audio" — attached files play first, then speech, and music is mixed under that. The file is written in the format its filename names.
-"places":["<attached filename>"] or "source":{"kind":"place","file":"<attached filename>"}
+kind "audio" — attached files play first, in the order named, then speech, and music is mixed under that. The file is written in the format its filename names.
+"places":["<attached filename>"] plays that whole file.
+{"file":"<attached filename>","start_sec":<seconds>,"end_sec":<seconds>,"duration_sec":<seconds>} plays that span of an attached file.
+start_sec defaults to 0. end_sec defaults to the end of the file. duration_sec is the length of that piece from start_sec. Leave end_sec and duration_sec out to play the file through. The platform does not choose the span.
+"source":{"kind":"place","file":"<attached filename>"} is one whole file.
 "speech":[{"text":"<text>","voice":"<voice name>","style":"<delivery>"}] (default voice Sulafat)
-"music":{"file":"<attached filename>"} or "music":{"prompt":"<prompt>","instrumental":<true|false>,"duration_sec":<seconds>} (default instrumental)
+"music":{"file":"<attached filename>","start_sec":<seconds>,"end_sec":<seconds>,"duration_sec":<seconds>} or "music":{"prompt":"<prompt>","instrumental":<true|false>,"duration_sec":<seconds>} (default instrumental). On a placed file the span fields are that piece, with the same defaults as a place. On a prompt, duration_sec is how long to generate it.
 Mix, optional: "speech_level_db":<dB> on the deliverable, and on music "level_db":<dB> and "until":"speech"|"music"|"longest" (how long the mix runs; default speech). With no level set, speech and music are mixed at equal weight.
+duration_sec on the deliverable is the finished file. Shorter than the assembled audio keeps the start and stops. A longer one is not filled. The platform does not repeat the audio. It does not divide that length across the places.
 
 Attached files inside your markup — write {{inline:exact-name.svg}} where the file should go, in any HTML or SVG you write. The platform pastes the file there, unchanged. An SVG is pasted as its markup, so your CSS can still size and recolour it. Its ids are prefixed, so the same token may be used several times and two marks never collide. A png or jpg becomes a data: URI for src or url(), and so does an SVG when the token sits inside src="…" or url(…). A ttf, otf, woff, or woff2 becomes a data URI. A video or an audio file is not pasted. That token is left out of the markup. Do not retype the contents of an attached file. Name it.
 
@@ -695,7 +713,7 @@ function normalizeDeliverable(raw: unknown, index: number): Record<string, unkno
     fit: fitOf(row.fit),
     pad_color: str(row.pad_color),
     audio: row.audio === "mute" || row.audio === "keep" ? row.audio : undefined,
-    places: strings(row.places),
+    places: normalizePlaces(row.places),
   };
   if (Array.isArray(row.slides)) {
     base.slides = row.slides.map((slide) => normalizeSlide(slide)).filter(Boolean);
@@ -764,6 +782,8 @@ function normalizeDeliverable(raw: unknown, index: number): Record<string, unkno
         prompt,
         file,
         instrumental: bool(music.instrumental),
+        start_sec: num(music.start_sec),
+        end_sec: num(music.end_sec),
         duration_sec: num(music.duration_sec),
         level_db: num(music.level_db),
         until: ["speech", "music", "longest"].includes(String(music.until ?? "").trim().toLowerCase())
@@ -1230,17 +1250,15 @@ async function buildAudio(
   const dir = path.join(ctx.stagingDir, "slots");
   fs.mkdirSync(dir, { recursive: true });
   const pieces: string[] = [];
-  const placedNames = [...(item.places ?? [])];
+  const placed = [...(item.places ?? [])];
   if (item.source?.kind === "place") {
     const file = item.source.file?.trim();
     if (!file) throw new Error(`${item.filename}: place source needs a filename`);
-    if (!placedNames.some((name) => name.toLowerCase() === file.toLowerCase())) placedNames.push(file);
+    const named = placed.some((place) => (typeof place === "string" ? place : place.file).toLowerCase() === file.toLowerCase());
+    if (!named) placed.push(file);
   }
-  for (const name of placedNames) {
-    const found = findNamed(ctx, name);
-    if (!found) throw new Error(`Attached file not found: ${name}`);
-    pieces.push(found);
-  }
+  const cut = await atOnce(placed, 2, (place, index) => audioSpan(item, ctx, place, index));
+  pieces.push(...cut);
   if (item.speech?.length) {
     onStatus?.(`Generating ${item.speech.length} speech cue(s) for ${item.filename}…`);
     for (let i = 0; i < item.speech.length; i++) {
@@ -1264,9 +1282,12 @@ async function buildAudio(
   }
   let musicPath: string | undefined;
   if (item.music?.file && !item.music.prompt) {
-    const found = findNamed(ctx, item.music.file);
-    if (!found) throw new Error(`Attached file not found: ${item.music.file}`);
-    musicPath = found;
+    musicPath = await audioSpan(item, ctx, {
+      file: item.music.file,
+      start_sec: item.music.start_sec,
+      end_sec: item.music.end_sec,
+      duration_sec: item.music.duration_sec,
+    }, placed.length);
   } else if (item.music?.prompt) {
     onStatus?.(`Generating music for ${item.filename}…`);
     musicPath = path.join(dir, `${safeId(item.id)}-music.wav`);
@@ -1278,14 +1299,65 @@ async function buildAudio(
       onStatus,
     });
   }
+  let out: string;
   if (speechPath && musicPath) {
     const mixed = path.join(dir, `${safeId(item.id)}-mix.wav`);
     await ffmpeg(["-i", speechPath, "-i", musicPath, "-filter_complex", mixFilter(item), "-c:a", "pcm_s16le", mixed]);
-    return mixed;
+    out = mixed;
+  } else {
+    const only = speechPath || musicPath;
+    if (!only) throw new Error(`${item.filename}: audio produced no file`);
+    out = only;
   }
-  const only = speechPath || musicPath;
-  if (!only) throw new Error(`${item.filename}: audio produced no file`);
-  return only;
+  return finishAudioLength(item, out, dir);
+}
+
+/** One placed file, or the span of it the reply named. No span is the whole file. */
+async function audioSpan(
+  item: CompositionDeliverable,
+  ctx: MediaToolContext,
+  place: string | { file: string; start_sec?: number; end_sec?: number; duration_sec?: number },
+  index: number,
+): Promise<string> {
+  const spec = typeof place === "string" ? { file: place } : place;
+  const span = clipSpan({ startSec: spec.start_sec, endSec: spec.end_sec, durationSec: spec.duration_sec });
+  const found = findNamed(ctx, spec.file);
+  if (!found) throw new Error(`Attached file not found: ${spec.file}`);
+  if (!span) return found;
+  const id = safeId(`${item.id}-acut${index + 1}`);
+  await executeMediaTool(
+    "cut_audio",
+    {
+      id,
+      source: spec.file,
+      filename: `slots/${id}.wav`,
+      start_sec: spec.start_sec ?? 0,
+      end_sec: spec.end_sec,
+      duration_sec: spec.duration_sec,
+    },
+    ctx,
+  );
+  const abs = ctx.staged.get(id)?.absPath;
+  if (!abs) throw new Error(`${item.filename}: ${spec.file} was not cut`);
+  return abs;
+}
+
+/** A shorter finished length keeps the start. A longer one is the audio that was assembled. */
+async function finishAudioLength(item: CompositionDeliverable, file: string, dir: string): Promise<string> {
+  if (item.duration_sec == null) return file;
+  const probed = await probeFile(file);
+  const got = probed.duration ?? 0;
+  if (!(got > 0)) return file;
+  if (item.duration_sec > got + 0.05) {
+    recordPlatformNote("The finished duration is longer than the audio, so the file was not extended. The platform does not repeat it.");
+    return file;
+  }
+  if (item.duration_sec < got - 0.05) {
+    const trimmed = path.join(dir, `${safeId(item.id)}-len.wav`);
+    await ffmpeg(["-i", file, "-t", item.duration_sec.toFixed(3), "-c:a", "pcm_s16le", trimmed]);
+    return trimmed;
+  }
+  return file;
 }
 
 async function emitDocument(
@@ -2027,6 +2099,29 @@ function bool(value: unknown): boolean | undefined {
   if (value === "true") return true;
   if (value === "false") return false;
   return undefined;
+}
+
+function normalizePlaces(value: unknown): Array<string | { file: string; start_sec?: number; end_sec?: number; duration_sec?: number }> {
+  const list = Array.isArray(value) ? value : typeof value === "string" && value.trim() ? [value] : [];
+  return list.map((item, index) => {
+    if (typeof item === "string") {
+      const file = item.trim();
+      if (!file) throw new Error(`place ${index + 1} needs an attached file`);
+      return file;
+    }
+    if (!item || typeof item !== "object") throw new Error(`place ${index + 1} needs an attached file`);
+    const row = item as Record<string, unknown>;
+    const file = str(row.file) || str(row.filename) || str(row.name);
+    if (!file) throw new Error(`place ${index + 1} needs an attached file`);
+    const place: { file: string; start_sec?: number; end_sec?: number; duration_sec?: number } = { file };
+    const start = num(row.start_sec);
+    const end = num(row.end_sec);
+    const duration = num(row.duration_sec);
+    if (start !== undefined) place.start_sec = start;
+    if (end !== undefined) place.end_sec = end;
+    if (duration !== undefined) place.duration_sec = duration;
+    return place;
+  });
 }
 
 function strings(value: unknown): string[] {
