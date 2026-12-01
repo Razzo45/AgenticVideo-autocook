@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { buildJoinVideosFilter } from "../../src/autocook/mediaTools";
+import { buildJoinVideosFilter, joinEncodeSeconds } from "../../src/autocook/mediaTools";
 
 describe("join_videos filter graph", () => {
   it("interleaves video and audio pads for concat when every clip has audio", () => {
@@ -25,5 +25,12 @@ describe("join_videos filter graph", () => {
     });
     assert.match(graph, /\[v0\]\[v1\]concat=n=2:v=1:a=0\[v\]/);
     assert.doesNotMatch(graph, /\[a0\]/);
+  });
+
+  it("stops a long join at the finished length the reply named", () => {
+    assert.equal(joinEncodeSeconds(90 * 60, 715), 715);
+    assert.equal(joinEncodeSeconds(600, 715), null);
+    assert.equal(joinEncodeSeconds(90 * 60, undefined), null);
+    assert.equal(joinEncodeSeconds(90 * 60, 4000), null);
   });
 });

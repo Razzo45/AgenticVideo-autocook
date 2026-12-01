@@ -15,7 +15,7 @@ import { exportPdf } from "../autocook/exportPdf";
 import { withGeminiOwner } from "./geminiAdmission";
 import type { BrainLabel } from "./brainChoice";
 import { generateLyriaMusic, generateSpeechTts } from "./geminiAudio";
-import { assertInlinable, expandInlineFiles, inlineNames, lookupInlineFile } from "./inlineFiles";
+import { assertInlinable, canPasteInline, expandInlineFiles, inlineNames, lookupInlineFile } from "./inlineFiles";
 import { stage } from "./stageLog";
 import { convertImage, encodeMediaTo, extensionFor as imageExtension, formatForFilename, sniffImage } from "./mediaFormat";
 import { embeddingAllowed, toEot } from "./eot";
@@ -291,7 +291,7 @@ kind "audio" — attached files play first, then speech, and music is mixed unde
 "music":{"file":"<attached filename>"} or "music":{"prompt":"<prompt>","instrumental":<true|false>,"duration_sec":<seconds>} (default instrumental)
 Mix, optional: "speech_level_db":<dB> on the deliverable, and on music "level_db":<dB> and "until":"speech"|"music"|"longest" (how long the mix runs; default speech). With no level set, speech and music are mixed at equal weight.
 
-Attached files inside your markup — write {{inline:exact-name.svg}} where the file should go, in any HTML or SVG you write. The platform pastes the file there, unchanged. An SVG is pasted as its markup, so your CSS can still size and recolour it. Its ids are prefixed, so the same token may be used several times and two marks never collide. A png or jpg becomes a data: URI for src or url(), and so does an SVG when the token sits inside src="…" or url(…). Do not retype the contents of an attached file. Name it.
+Attached files inside your markup — write {{inline:exact-name.svg}} where the file should go, in any HTML or SVG you write. The platform pastes the file there, unchanged. An SVG is pasted as its markup, so your CSS can still size and recolour it. Its ids are prefixed, so the same token may be used several times and two marks never collide. A png or jpg becomes a data: URI for src or url(), and so does an SVG when the token sits inside src="…" or url(…). A video or an audio file is not pasted. That token is left out of the markup. Do not retype the contents of an attached file. Name it.
 
 ${generatorFacts()}
 
@@ -461,7 +461,8 @@ function assertInlineFilesExist(composition: Composition, filesByName: Map<strin
         if (!abs) {
           throw new Error(`${item.filename}: {{inline:${name}}} does not match an attached filename`);
         }
-        // Checked while the brain can still be asked to fix it, not at build time.
+        // A video or audio file is left out at build. A picture that is too large to paste still fails here.
+        if (!canPasteInline(abs)) continue;
         try {
           assertInlinable(abs, name);
         } catch (err) {
@@ -942,7 +943,7 @@ async function resolveSource(opts: {
   const { source, id, ctx } = opts;
   fs.mkdirSync(ctx.stagingDir, { recursive: true });
   if (source.kind === "svg" || source.svg) {
-    const svg = expandInlineFiles(source.svg?.trim() ?? "", ctx.filesByName);
+    const svg = expandInlineFiles(source.svg?.trim() ?? "", ctx.filesByName, `${opts.ownerId}:${id}`);
     if (!svg) throw new Error(`${id}: svg source is empty`);
     const rel = `slots/${id}.svg`;
     await runTool(opts.ownerId, id, ctx, "write_svg", { id, svg, filename: rel });
@@ -1098,7 +1099,7 @@ async function buildVideo(
     const joined = safeId(`${item.id}-joined`);
     await executeMediaTool(
       "join_videos",
-      { id: joined, clips: ids, filename: `slots/${joined}.mp4`, audio },
+      { id: joined, clips: ids, filename: `slots/${joined}.mp4`, audio, duration_sec: item.duration_sec },
       ctx,
     );
     currentId = joined;

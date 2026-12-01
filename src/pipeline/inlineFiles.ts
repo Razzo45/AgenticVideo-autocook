@@ -9,6 +9,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { recordPlatformNote } from "./platformNotes";
 
 export const INLINE_TOKEN = /\{\{\s*inline\s*:\s*([^}]+?)\s*\}\}/g;
 
@@ -26,15 +27,18 @@ const IMAGE_MIME: Record<string, string> = {
  */
 const INLINE_MAX_BYTES = (Number(process.env.INLINE_MAX_MB) || 64) * 1024 * 1024;
 
-/** Throws when the named file cannot be inlined (wrong type, or over the guard). */
+/** Text and images are pasted. Video and audio are not markup, so the token is left out. */
+export function canPasteInline(abs: string): boolean {
+  const ext = path.extname(abs).toLowerCase();
+  return TEXT_EXT.has(ext) || Boolean(IMAGE_MIME[ext]);
+}
+
+/** Throws when a file that would be pasted is over the guard. */
 export function assertInlinable(abs: string, name: string): void {
+  if (!canPasteInline(abs)) return;
   const size = fs.statSync(abs).size;
   if (size > INLINE_MAX_BYTES) {
     throw new Error(`{{inline:${name}}} is ${size} bytes. Place it as an asset instead.`);
-  }
-  const ext = path.extname(abs).toLowerCase();
-  if (!TEXT_EXT.has(ext) && !IMAGE_MIME[ext]) {
-    throw new Error(`{{inline:${name}}} is not a text file or an image. Place it as an asset instead.`);
   }
 }
 
@@ -100,7 +104,11 @@ function inUrlPosition(before: string): boolean {
   return /(?:\bsrc|\bhref|\bposter|\bdata)\s*=\s*["']\s*$/i.test(tail) || /url\(\s*["']?\s*$/i.test(tail);
 }
 
-function expansionFor(abs: string, name: string, asUrl: boolean): string {
+function expansionFor(abs: string, name: string, asUrl: boolean, noteOwner?: string): string {
+  if (!canPasteInline(abs)) {
+    recordPlatformNote(`{{inline:${name}}} was left out of the markup. A video or an audio file is not pasted.`, noteOwner);
+    return "";
+  }
   assertInlinable(abs, name);
   const ext = path.extname(abs).toLowerCase();
   if (ext === ".svg" && asUrl) {
@@ -114,7 +122,11 @@ function expansionFor(abs: string, name: string, asUrl: boolean): string {
 }
 
 /** Replace every {{inline:name}} with the named file. An unknown name is an error. */
-export function expandInlineFiles(content: string, filesByName: Map<string, string> | undefined): string {
+export function expandInlineFiles(
+  content: string,
+  filesByName: Map<string, string> | undefined,
+  noteOwner?: string,
+): string {
   if (!content || !content.includes("{{")) return content;
   const cache = new Map<string, string>();
   return content.replace(INLINE_TOKEN, (_whole, raw: string, offset: number, all: string) => {
@@ -126,7 +138,7 @@ export function expandInlineFiles(content: string, filesByName: Map<string, stri
     if (cached !== undefined) return cached;
     const abs = lookupInlineFile(filesByName, name);
     if (!abs) throw new Error(`Attached file not found: ${name}`);
-    const text = expansionFor(abs, name, asUrl);
+    const text = expansionFor(abs, name, asUrl, noteOwner);
     cache.set(key, text);
     return text;
   });
