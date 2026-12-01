@@ -25,6 +25,7 @@ import { recordPlatformNote, takePlatformNotes } from "./platformNotes";
 import { prepareFonts, substitutionNote } from "./fontFetch";
 import { isStagedMarkupNote } from "./stagedMarkup";
 import { htmlToDocx } from "./docxWrite";
+import { burnOntoFootage } from "./burnVideo";
 
 const execFileAsync = promisify(execFile);
 const EMU_PER_INCH = 914400;
@@ -86,6 +87,23 @@ const clipSchema = z.object({
   references: z.array(z.string()).optional().default([]),
 });
 
+const burnSchema = z.object({
+  start: z.number().min(0).optional(),
+  end: z.number().positive().optional(),
+  text: z.string().optional(),
+  svg: z.string().optional(),
+  file: z.string().optional(),
+  x: z.number().optional(),
+  y: z.number().optional(),
+  w: z.number().optional(),
+  h: z.number().optional(),
+  size: z.number().positive().optional(),
+  bold: z.boolean().optional(),
+  color: z.string().optional(),
+  align: z.enum(["left", "center", "right"]).optional(),
+  font: z.string().optional(),
+});
+
 const speechSchema = z.object({
   text: z.string().min(1),
   voice: z.string().optional(),
@@ -124,6 +142,8 @@ export const deliverableSchema = z.object({
   svg: z.string().optional(),
   source: sourceSchema.optional(),
   clips: z.array(clipSchema).optional(),
+  /** Drawn on the finished footage: text, an SVG, or a still. */
+  burns: z.array(burnSchema).optional(),
   width: z.number().positive().optional(),
   height: z.number().positive().optional(),
   duration_sec: z.number().positive().optional(),
@@ -190,6 +210,7 @@ export function generatorFacts(): string {
 - Pictures: the image model chooses its own pixel size; width and height on a source resize the result. References must be pictures (png, jpg, webp, gif, svg).
 - GIF: an SVG drawn as a .gif plays that SVG's animation for one cycle and loops. A still SVG is one frame.
 - Video clips: 3–10 seconds, 16:9 or 9:16. References are pictures only; an attached video can be placed, fitted and joined, not used as generator input. A video prompt is sent as written up to ${VIDEO_PROMPT_MAX_CHARS} characters; a longer prompt is cut there and the cut is recorded with the deliverable.
+- A burn is drawn after that footage exists. It is the text, SVG, or still the reply names, for the span the reply names. The picture underneath stays the placed or generated footage.
 - Music prompts: artist names, record labels and "in the style of …" phrases are removed before sending, and "kids"/"children's" are reworded, because the music model refuses them.
 - PDF: HTML prints in Chromium. ${office ? "A pptx prints through LibreOffice." : "A pdf cannot be made from a pptx on this worker (no LibreOffice); write its HTML instead."}
 - Word: HTML is written as a document — headings, paragraphs, lists, tables, and pictures. A named font is stored for the viewer; it is not embedded. A picture with no size that is wider than the text column is scaled to that column, and the scale is recorded with the file.
@@ -258,6 +279,11 @@ kind "video" — "clips" in play order.
 {"prompt":"<prompt>","duration_sec":<3 to 10>,"aspect":"16:9"|"9:16","references":["<attached picture>"]} generates one (default 5 seconds, 16:9).
 width, height, and duration_sec on the deliverable are the finished file. The platform joins the clips and fits that file, and writes it in the format its filename names.
 "audio":"keep" keeps plate/generator audio through join/fit (only the size/duration/order work you asked for). "audio":"mute" strips audio before that encode. Set this from the job — the platform does not invent mute vs keep.
+"burns" are drawn on that finished footage. Each burn is one of text, an SVG, or a still, for a span of the file. Later burns paint over earlier ones.
+{"text":"<text>","start":<seconds>,"end":<seconds>,"x":<percent>,"y":<percent>,"w":<percent>,"h":<percent>,"size":<pixels>,"bold":<true|false>,"color":"<hex colour>","align":"left"|"center"|"right","font":"<family name>"}
+{"svg":"<svg markup>","start":<seconds>,"end":<seconds>,"x":<percent>,"y":<percent>,"w":<percent>,"h":<percent>}
+{"file":"<attached image>","start":<seconds>,"end":<seconds>,"x":<percent>,"y":<percent>,"w":<percent>,"h":<percent>}
+start defaults to 0 and end to the end of the footage. x and y default to 0. w and h fill the rest of the frame. Text size is pixels and is required for a text burn. Color default FFFFFF. Align default center. Bold default false. A text burn with no font is drawn in the worker's default face. A still is fitted inside its box. An SVG is drawn, then fitted inside its box, on a transparent page.
 
 kind "audio" — attached files play first, then speech, and music is mixed under that. The file is written in the format its filename names.
 "places":["<attached filename>"] or "source":{"kind":"place","file":"<attached filename>"}
@@ -598,6 +624,13 @@ function assertBuildable(composition: Composition): void {
           throw new Error(`${item.filename} clip ${index + 1}: needs a prompt or an attached file`);
         }
       }
+      for (const [index, burn] of (item.burns ?? []).entries()) {
+        const named = [burn.text?.trim(), burn.svg?.trim(), burn.file?.trim()].filter(Boolean);
+        if (named.length !== 1) throw new Error(`${item.filename} burn ${index + 1}: name text, an SVG, or a still`);
+        if (burn.text?.trim() && !(burn.size && burn.size > 0)) {
+          throw new Error(`${item.filename} burn ${index + 1}: text needs a size in pixels`);
+        }
+      }
     }
     const placedAudio =
       item.source?.kind === "place" || (item.places?.length ?? 0) > 0 || Boolean(item.music?.file?.trim());
@@ -700,6 +733,9 @@ function normalizeDeliverable(raw: unknown, index: number): Record<string, unkno
       })
       .filter(Boolean);
   }
+  if (Array.isArray(row.burns)) {
+    base.burns = row.burns.map((burn) => normalizeBurn(burn)).filter(Boolean);
+  }
   if (Array.isArray(row.speech)) {
     base.speech = row.speech
       .map((cue) => {
@@ -796,6 +832,33 @@ function normalizeAsset(raw: unknown, index: number): Record<string, unknown> | 
     filename: str(asset.filename),
     embed: asset.embed === "data_uri" ? "data_uri" : "path",
     source,
+  };
+}
+
+function normalizeBurn(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object") return null;
+  const row = raw as Record<string, unknown>;
+  const text = str(row.text);
+  const svg = str(row.svg);
+  let file = str(row.file);
+  if (!file && row.source && typeof row.source === "object") file = str((row.source as Record<string, unknown>).file);
+  if (!text && !svg && !file) return null;
+  const align = String(row.align ?? "").trim().toLowerCase();
+  return {
+    text,
+    svg,
+    file,
+    start: num(row.start),
+    end: num(row.end),
+    x: num(row.x),
+    y: num(row.y),
+    w: num(row.w),
+    h: num(row.h),
+    size: num(row.size),
+    bold: bool(row.bold),
+    color: str(row.color) || str(row.fill),
+    align: align === "left" || align === "center" || align === "right" ? align : undefined,
+    font: str(row.font),
   };
 }
 
@@ -1062,7 +1125,19 @@ async function buildVideo(
   }
   const abs = ctx.staged.get(currentId)?.absPath;
   if (!abs) throw new Error(`${item.filename}: video was not produced`);
-  return abs;
+  if (!item.burns?.length) return abs;
+  const burned = path.join(ctx.stagingDir, "slots", `${safeId(item.id)}-burned.mp4`);
+  onStatus?.(`Burning ${item.burns.length} layer(s) onto ${item.filename}…`);
+  await withGeminiOwner(`${ownerId}:${safeId(item.id)}`, () =>
+    burnOntoFootage({
+      footage: abs,
+      burns: item.burns ?? [],
+      dest: burned,
+      filename: item.filename,
+      filesByName: ctx.filesByName,
+    }),
+  );
+  return burned;
 }
 
 /**
