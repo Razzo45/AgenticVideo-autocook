@@ -422,6 +422,15 @@ export function buildJoinVideosFilter(opts: {
 const FIT_IMAGE_TIMEOUT_MS = 60_000;
 const FIT_VIDEO_TIMEOUT_MS = 3 * 60_000;
 const JOIN_VIDEOS_TIMEOUT_MS = 10 * 60_000;
+/** A finished file the reply names, up to an hour. The old 10-minute ceiling rejected a named 715s cut. */
+const MAX_FIT_SEC = 60 * 60;
+
+/** How much of a joined timeline to encode. Null means the whole timeline. */
+export function joinEncodeSeconds(totalSec: number, asked: unknown): number | null {
+  const duration = typeof asked === "number" ? asked : Number(asked);
+  if (!Number.isFinite(duration) || duration <= 0 || duration > MAX_FIT_SEC) return null;
+  return totalSec > duration + 0.05 ? duration : null;
+}
 const PROBE_TIMEOUT_MS = 30_000;
 
 /** Treat as motion when probe reports meaningful duration — not by file extension. */
@@ -793,8 +802,8 @@ export async function executeMediaTool(
     const outW = evenPixels(Math.round(width));
     const outH = evenPixels(Math.round(height));
     const duration = args.duration_sec == null || args.duration_sec === "" ? null : Number(args.duration_sec);
-    if (duration != null && (!Number.isFinite(duration) || duration <= 0 || duration > 600)) {
-      throw new Error("duration_sec must be between 0 and 600");
+    if (duration != null && (!Number.isFinite(duration) || duration <= 0 || duration > MAX_FIT_SEC)) {
+      throw new Error(`duration_sec must be between 0 and ${MAX_FIT_SEC}`);
     }
     const audio = audioMode(args.audio);
     const keepAudio = audio === "keep" && probedIn.hasAudio;
@@ -825,10 +834,11 @@ export async function executeMediaTool(
           : ["-c:a", resizeNeeded ? "aac" : "copy"]
         : ["-an"]),
     ];
+    const fitTimeoutMs = Math.min(MAX_FIT_SEC * 1000, Math.max(FIT_VIDEO_TIMEOUT_MS, Math.ceil((duration ?? 0) * 4) * 1000));
     await withStatusHeartbeat(
       ctx,
       `fit_video (${id})`,
-      ffmpegOut(absPath, argsFfmpeg, FIT_VIDEO_TIMEOUT_MS),
+      ffmpegOut(absPath, argsFfmpeg, fitTimeoutMs),
     );
     const probed = await probeSource(absPath);
     remember(ctx, { id, format: "mp4", filename, absPath, embed: "path", mime: "video/mp4" });
@@ -868,7 +878,11 @@ export async function executeMediaTool(
         );
         parts.push(partId);
       }
-      return executeMediaTool("join_videos", { id, clips: parts, filename: args.filename, audio: args.audio }, ctx);
+      return executeMediaTool(
+        "join_videos",
+        { id, clips: parts, filename: args.filename, audio: args.audio, duration_sec: args.duration_sec },
+        ctx,
+      );
     }
     const filename = claimRel(ctx, String(args.filename ?? `assets/${id}.mp4`), id);
     const sources = clips.map((clip) => resolveSource(ctx, clip));
@@ -879,7 +893,9 @@ export async function executeMediaTool(
     const fps = first.fps && first.fps > 0 ? Math.round(first.fps * 1000) / 1000 : 24;
     const probes = await Promise.all(sources.map((src) => probeSource(src)));
     const totalSec = probes.reduce((sum, probe) => sum + (probe.duration && probe.duration > 0 ? probe.duration : 10), 0);
-    const joinTimeoutMs = Math.min(60 * 60_000, Math.max(JOIN_VIDEOS_TIMEOUT_MS, Math.ceil(totalSec * 4) * 1000));
+    // The finished length is applied here. Encoding every full camera and trimming afterwards repeats the same footage for nothing.
+    const stopAt = joinEncodeSeconds(totalSec, args.duration_sec);
+    const joinTimeoutMs = Math.min(60 * 60_000, Math.max(JOIN_VIDEOS_TIMEOUT_MS, Math.ceil((stopAt ?? totalSec) * 4) * 1000));
     const audio = audioMode(args.audio);
     const audioCount = probes.filter((probe) => probe.hasAudio).length;
     let withAudio = false;
@@ -920,6 +936,7 @@ export async function executeMediaTool(
           "yuv420p",
           "-r",
           String(fps),
+          ...(stopAt != null ? ["-t", stopAt.toFixed(3)] : []),
         ],
         joinTimeoutMs,
       ),

@@ -5,6 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { expandInlineFiles, inlineNames, namespaceSvgIds } from "../../src/pipeline/inlineFiles";
 import { composeInstructions, parseComposition } from "../../src/pipeline/composition";
+import { takePlatformNotes } from "../../src/pipeline/platformNotes";
 
 function fixture(): { dir: string; files: Map<string, string> } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "inline-"));
@@ -51,10 +52,13 @@ describe("inline attached files", () => {
     assert.equal(out.split('id="tern-logo-glyph0-0"').length - 1, 2);
   });
 
-  it("turns a raster image into a data URI and refuses other binaries", () => {
+  it("turns a raster image into a data URI and leaves a video out of the markup", () => {
     const { files } = fixture();
     assert.match(expandInlineFiles(`<img src="{{inline:dot.png}}">`, files), /src="data:image\/png;base64,[A-Za-z0-9+/=]+"/);
-    assert.throws(() => expandInlineFiles(`{{inline:clip.mp4}}`, files), /Place it as an asset/);
+    const out = expandInlineFiles(`<div class="card"><video src="{{inline:clip.mp4}}"></video><p>Tess</p></div>`, files);
+    assert.equal(out, `<div class="card"><video src=""></video><p>Tess</p></div>`);
+    const notes = takePlatformNotes("-");
+    assert.ok(notes.some((note) => note.includes("clip.mp4") && note.includes("left out of the markup")));
   });
 
   it("gives an SVG as a data URI where a URL belongs", () => {
@@ -77,12 +81,16 @@ describe("inline attached files", () => {
     assert.ok(out.length > 16_000_000);
   });
 
-  it("a file that cannot be inlined is refused at parse time, with the fix named", () => {
+  it("accepts a video pasted into a still, and the build leaves that token out", () => {
     const { files } = fixture();
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg"><image href="{{inline:clip.mp4}}"/><text>Tess</text></svg>`;
     const reply = JSON.stringify({
-      deliverables: [{ id: "p", filename: "P.pdf", kind: "pdf", html: `<video src="{{inline:clip.mp4}}"></video>` }],
+      deliverables: [{ id: "p", filename: "Tess.png", kind: "image", source: { kind: "svg", svg } }],
     });
-    assert.throws(() => parseComposition(reply, { filesByName: files }), /P\.pdf: .*Place it as an asset instead/);
+    const parsed = parseComposition(reply, { filesByName: files });
+    assert.equal(parsed.deliverables.length, 1);
+    const out = expandInlineFiles(parsed.deliverables[0]!.source?.svg ?? "", files);
+    assert.equal(out, `<svg xmlns="http://www.w3.org/2000/svg"><image href=""/><text>Tess</text></svg>`);
   });
 
   it("names the file that is missing", () => {
@@ -108,6 +116,8 @@ describe("inline attached files", () => {
   });
 
   it("tells the brain about the token", () => {
-    assert.match(composeInstructions([{ deliverable: "pdf", filename: "a.pdf" }], ["logo.svg"]), /\{\{inline:exact-name\.svg\}\}/);
+    const facts = composeInstructions([{ deliverable: "pdf", filename: "a.pdf" }], ["logo.svg"]);
+    assert.match(facts, /\{\{inline:exact-name\.svg\}\}/);
+    assert.match(facts, /A video or an audio file is not pasted/);
   });
 });
