@@ -2473,7 +2473,8 @@ export async function deleteRun(runId: string): Promise<{ id: string; diskError?
 export async function retryRun(runId: string): Promise<void> {
   const run = await getRun(runId);
   if (!run) throw new Error("Unknown run");
-  if (run.status !== "failed" && !(run.status === "waiting_human" && run.gate === "clip")) {
+  const taskAgain = run.pipeline_mode === "task" && (run.status === "failed" || run.status === "exported");
+  if (!taskAgain && run.status !== "failed" && !(run.status === "waiting_human" && run.gate === "clip")) {
     throw new Error("Only failed runs (or partial clip batches) can retry");
   }
 

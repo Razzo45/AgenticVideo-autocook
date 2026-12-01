@@ -148,6 +148,23 @@ export const MEDIA_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     },
   },
   {
+    name: "cut_audio",
+    description:
+      "Play one span of an existing audio file. start_sec defaults to 0. end_sec defaults to the end of the file. duration_sec is the length from start_sec. Does not choose a span or reorder.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        id: { type: Type.STRING },
+        source: { type: Type.STRING, description: "Staged id or filename." },
+        filename: { type: Type.STRING, description: "Output path, e.g. assets/cut.wav" },
+        start_sec: { type: Type.NUMBER, description: "Where the span starts in the source. Default 0." },
+        end_sec: { type: Type.NUMBER, description: "Where the span stops in the source. Default the end of the file." },
+        duration_sec: { type: Type.NUMBER, description: "Length of the span from start_sec." },
+      },
+      required: ["id", "source", "filename"],
+    },
+  },
+  {
     name: "fit_video",
     description:
       "Resize, pad, crop, or trim an existing MP4. Does not regenerate the picture. Width and height are rounded to even pixels. A shorter duration_sec keeps the start and stops. A longer one is not filled; the file stays the source. The platform does not repeat it. contain pads, cover crops, stretch scales. audio keep preserves source audio; mute strips it before encode.",
@@ -896,6 +913,48 @@ export async function executeMediaTool(
       mime: "video/mp4",
       width: out.width,
       height: out.height,
+      duration_sec: out.duration,
+      has_audio: out.hasAudio,
+      bytes: fs.statSync(absPath).size,
+    };
+  }
+
+  if (name === "cut_audio") {
+    const filename = claimRel(ctx, String(args.filename ?? `assets/${id}.wav`), id);
+    const source = resolveSource(ctx, String(args.source ?? args.source_id ?? ""));
+    const probed = await probeSource(source);
+    if (!probed.hasAudio) throw new Error("the file has no audio");
+    const span = clipSpan({
+      startSec: args.start_sec == null || args.start_sec === "" ? null : Number(args.start_sec),
+      endSec: args.end_sec == null || args.end_sec === "" ? null : Number(args.end_sec),
+      durationSec: args.duration_sec == null || args.duration_sec === "" ? null : Number(args.duration_sec),
+      sourceDuration: probed.duration,
+    });
+    const absPath = path.join(ctx.stagingDir, filename);
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    if (!span) {
+      if (path.resolve(source) !== path.resolve(absPath)) fs.copyFileSync(source, absPath);
+    } else {
+      const length = span.length ?? Math.max(0.05, (probed.duration ?? span.start) - span.start);
+      ctx.onStatus?.(toolStatus(ctx, `cut_audio (${id}, ${span.start.toFixed(2)}s + ${length.toFixed(2)}s)…`));
+      const cutTimeoutMs = Math.min(MAX_FIT_SEC * 1000, Math.max(FIT_VIDEO_TIMEOUT_MS, Math.ceil(length * 8) * 1000));
+      await withStatusHeartbeat(
+        ctx,
+        `cut_audio (${id})`,
+        ffmpegOut(
+          absPath,
+          ["-ss", span.start.toFixed(3), "-i", source, "-t", length.toFixed(3), "-vn", "-c:a", "pcm_s16le"],
+          cutTimeoutMs,
+        ),
+      );
+    }
+    const out = await probeSource(absPath);
+    remember(ctx, { id, format: "wav", filename, absPath, embed: "path", mime: "audio/wav" });
+    return {
+      ok: true,
+      id,
+      filename,
+      mime: "audio/wav",
       duration_sec: out.duration,
       has_audio: out.hasAudio,
       bytes: fs.statSync(absPath).size,

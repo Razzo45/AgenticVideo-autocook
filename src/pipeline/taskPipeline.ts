@@ -37,7 +37,7 @@ import { runDir } from "./paths";
 import { stageLocalPath } from "./geminiStaging";
 import crypto from "node:crypto";
 import { svgDocument } from "./svgHops";
-import { ensureAbsRunFile, persistRunFile } from "./storage";
+import { ensureAbsRunFile, persistRunFile, runFileExists } from "./storage";
 import { weightFromDeliverables, type PlannedDeliverable } from "./taskWeight";
 import {
   buildComposition,
@@ -174,6 +174,24 @@ function sameName(a: string | undefined, b: string | undefined): boolean {
  * planned files is cut back to its own slice, so a task does not ship duplicates.
  * A single-file call whose reply renamed the file keeps the first deliverable.
  */
+/** A reused reply whose file is already saved is not built again. A new reply is. */
+export function splitCarryAndBuild<T extends { id: string; filename: string }>(
+  merged: T[],
+  reusedIds: ReadonlySet<string>,
+  previous: { id: string; label: string; path: string }[],
+): { carry: { id: string; label: string; path: string }[]; build: T[] } {
+  const carry: { id: string; label: string; path: string }[] = [];
+  const build: T[] = [];
+  for (const item of merged) {
+    const prev = reusedIds.has(item.id)
+      ? previous.find((row) => row.id === item.id || row.label.toLowerCase() === item.filename.toLowerCase())
+      : undefined;
+    if (prev?.path) carry.push(prev);
+    else build.push(item);
+  }
+  return { carry, build };
+}
+
 export function keepPlannedDeliverables<T extends { id: string; filename: string }>(
   slice: PlannedDeliverable[],
   written: T[],
@@ -682,6 +700,11 @@ export async function jobTaskExecute(run: RunRow): Promise<void> {
 
   /** Platform notes per deliverable id, written into deliverables.json with the file. */
   const fileNotes = new Map<string, string[]>();
+  /** Deliverable ids whose reply was already saved. Their file is not built again. */
+  const reusedIds = new Set<string>();
+  const markReused = (items: Composition["deliverables"]) => {
+    for (const item of items) reusedIds.add(item.id);
+  };
 
   const writeSlice = async (slice: PlannedDeliverable[], sliceIndex: number): Promise<Composition["deliverables"]> => {
     const sliceStarted = Date.now();
@@ -692,6 +715,7 @@ export async function jobTaskExecute(run: RunRow): Promise<void> {
         files: saved.map((item) => item.filename).join(","),
       });
       for (const [id, list] of Object.entries(loadSliceNotes(dir, sliceIndex))) for (const text of list) addNote(fileNotes, id, text);
+      markReused(saved);
       return saved;
     }
     let rebuiltAfter: string | undefined;
@@ -836,6 +860,7 @@ export async function jobTaskExecute(run: RunRow): Promise<void> {
           logStage(run.id, `brain ${sliceIndex + 1}/${slices.length} kept`, Date.now() - sliceStarted, {
             files: landed.map((item) => item.filename).join(","),
           });
+          markReused(landed);
           return landed;
         }
       }
@@ -896,30 +921,47 @@ export async function jobTaskExecute(run: RunRow): Promise<void> {
 
   if (!merged.length) throw new Error(`${label} finished without writing a deliverable`);
 
-  const composition: Composition = { deliverables: merged };
   const compositionPath = taskCompositionWritePath(dir);
-  fs.writeFileSync(compositionPath, JSON.stringify(composition, null, 2));
+  fs.writeFileSync(compositionPath, JSON.stringify({ deliverables: merged }, null, 2));
   await persistRunFile(compositionPath);
 
-  const built = await stage(
-    run.id,
-    "build",
-    () =>
-      buildComposition({
-        composition,
-        workDir: dir,
-        filesByName,
-        ownerId: run.id,
-        brainLabel: label,
-        onStatus: (msg) => {
-          void updateRun(run.id, { error: msg });
-        },
-      }),
-    (files) => ({ files: files.length }),
-  );
-  if (!built.length) throw new Error(`${label} finished without creating a file`);
+  const previous = await loadTaskDeliverables(run.id);
+  const split = splitCarryAndBuild(merged, reusedIds, previous);
+  const carry: TaskDeliverable[] = [];
+  const toBuild = [...split.build];
+  for (const row of split.carry) {
+    if (await runFileExists(row.path)) carry.push(row);
+    else {
+      const again = merged.find((item) => item.id === row.id || item.filename.toLowerCase() === row.label.toLowerCase());
+      if (again) toBuild.push(again);
+    }
+  }
+  const built = toBuild.length
+    ? await stage(
+        run.id,
+        "build",
+        () =>
+          buildComposition({
+            composition: { deliverables: toBuild },
+            workDir: dir,
+            filesByName,
+            ownerId: run.id,
+            brainLabel: label,
+            onStatus: (msg) => {
+              void updateRun(run.id, { error: msg });
+            },
+          }),
+        (files) => ({ files: files.length }),
+      )
+    : [];
+  if (!built.length && !carry.length) throw new Error(`${label} finished without creating a file`);
 
   const deliverables: TaskDeliverable[] = [];
+  const builtNames = new Set(built.map((file) => file.filename.toLowerCase()));
+  for (const row of carry) {
+    if (builtNames.has(row.label.toLowerCase())) continue;
+    deliverables.push(row);
+  }
   for (const file of built) {
     const notes = [...(fileNotes.get(file.id) ?? []), ...(file.notes ?? [])];
     deliverables.push({ id: file.id, label: file.filename, path: file.absPath, ...(notes.length ? { notes } : {}) });
