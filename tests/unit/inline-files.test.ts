@@ -52,6 +52,15 @@ describe("inline attached files", () => {
     assert.equal(out.split('id="tern-logo-glyph0-0"').length - 1, 2);
   });
 
+  it("pastes a font as a data URI and leaves a video out of the markup", () => {
+    const { dir, files } = fixture();
+    const font = path.join(dir, "Figtree.ttf");
+    fs.writeFileSync(font, Buffer.from("font-bytes"));
+    files.set("figtree.ttf", font);
+    const out = expandInlineFiles(`url('{{inline:Figtree.ttf}}')`, files);
+    assert.match(out, /^url\('data:font\/ttf;base64,[A-Za-z0-9+/=]+'\)$/);
+  });
+
   it("turns a raster image into a data URI and leaves a video out of the markup", () => {
     const { files } = fixture();
     assert.match(expandInlineFiles(`<img src="{{inline:dot.png}}">`, files), /src="data:image\/png;base64,[A-Za-z0-9+/=]+"/);
@@ -119,5 +128,6 @@ describe("inline attached files", () => {
     const facts = composeInstructions([{ deliverable: "pdf", filename: "a.pdf" }], ["logo.svg"]);
     assert.match(facts, /\{\{inline:exact-name\.svg\}\}/);
     assert.match(facts, /A video or an audio file is not pasted/);
+    assert.match(facts, /A ttf, otf, woff, or woff2 becomes a data URI/);
   });
 });
