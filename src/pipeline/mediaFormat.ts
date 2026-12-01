@@ -154,27 +154,41 @@ async function overlaysFor(
     if (!(w > 0 && h > 0) || !(canvasW > 0 && canvasH > 0)) continue;
     let box: Buffer;
     try {
+      // meet is letterboxed into the box the reply named. A smaller bitmap makes the crop fall outside it, and sharp then rejects the whole still.
       box = await sharp(image.bytes, { limitInputPixels: false })
-        .resize(w, h, { fit: image.fit, position: image.position })
+        .resize(w, h, {
+          fit: image.fit === "inside" ? "contain" : image.fit,
+          position: image.position,
+          background: { r: 0, g: 0, b: 0, alpha: 0 },
+        })
         .png()
         .toBuffer();
     } catch {
       recordPlatformNote("A picture inside the SVG could not be read, so the file was drawn without it.");
       continue;
     }
+    const placed = await sharp(box).metadata();
+    const bw = placed.width ?? 0;
+    const bh = placed.height ?? 0;
+    if (bw < 1 || bh < 1) continue;
     const x = image.x * scaleX;
     const y = image.y * scaleY;
     const left = Math.max(0, Math.round(x));
     const top = Math.max(0, Math.round(y));
-    const cropLeft = Math.max(0, Math.min(w, Math.round(-Math.min(x, 0))));
-    const cropTop = Math.max(0, Math.min(h, Math.round(-Math.min(y, 0))));
-    const cropW = Math.min(w - cropLeft, canvasW - left);
-    const cropH = Math.min(h - cropTop, canvasH - top);
+    const cropLeft = Math.max(0, Math.min(bw, Math.round(-Math.min(x, 0))));
+    const cropTop = Math.max(0, Math.min(bh, Math.round(-Math.min(y, 0))));
+    const cropW = Math.min(bw - cropLeft, canvasW - left);
+    const cropH = Math.min(bh - cropTop, canvasH - top);
     if (cropW < 1 || cropH < 1 || left >= canvasW || top >= canvasH) continue;
-    const piece =
-      cropLeft || cropTop || cropW !== w || cropH !== h
-        ? await sharp(box).extract({ left: cropLeft, top: cropTop, width: cropW, height: cropH }).png().toBuffer()
-        : box;
+    let piece = box;
+    if (cropLeft || cropTop || cropW !== bw || cropH !== bh) {
+      try {
+        piece = await sharp(box).extract({ left: cropLeft, top: cropTop, width: cropW, height: cropH }).png().toBuffer();
+      } catch {
+        recordPlatformNote("A picture inside the SVG could not be placed in its box, so the file was drawn without it.");
+        continue;
+      }
+    }
     layers.push({ input: piece, left, top });
   }
   return layers;

@@ -110,6 +110,24 @@ export const MEDIA_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     },
   },
   {
+    name: "cut_video",
+    description:
+      "Play one span of an existing MP4. start_sec defaults to 0. end_sec defaults to the end of the file. duration_sec is the length from start_sec. Does not choose a span, resize, or reorder.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        id: { type: Type.STRING },
+        source: { type: Type.STRING, description: "Staged id or filename." },
+        filename: { type: Type.STRING, description: "Output path, e.g. assets/cut.mp4" },
+        start_sec: { type: Type.NUMBER, description: "Where the span starts in the source. Default 0." },
+        end_sec: { type: Type.NUMBER, description: "Where the span stops in the source. Default the end of the file." },
+        duration_sec: { type: Type.NUMBER, description: "Length of the span from start_sec." },
+        audio: { type: Type.STRING, description: "keep (default) or mute." },
+      },
+      required: ["id", "source", "filename"],
+    },
+  },
+  {
     name: "fit_video",
     description:
       "Resize, pad, crop, trim, or loop an existing MP4. Does not regenerate the picture. Width and height are rounded to even pixels. duration_sec may be longer than 10 by looping, or shorter by trimming. contain pads, cover crops, stretch scales. audio keep preserves source audio; mute strips it before encode.",
@@ -430,6 +448,37 @@ export function joinEncodeSeconds(totalSec: number, asked: unknown): number | nu
   const duration = typeof asked === "number" ? asked : Number(asked);
   if (!Number.isFinite(duration) || duration <= 0 || duration > MAX_FIT_SEC) return null;
   return totalSec > duration + 0.05 ? duration : null;
+}
+
+/**
+ * The span of one clip the reply named. Null means the whole file: no start, and no
+ * end or length. The platform does not pick a span.
+ */
+export function clipSpan(opts: {
+  startSec?: number | null;
+  endSec?: number | null;
+  durationSec?: number | null;
+  sourceDuration?: number | null;
+}): { start: number; length: number | null } | null {
+  const start = opts.startSec == null ? 0 : opts.startSec;
+  const end = opts.endSec == null ? null : opts.endSec;
+  const duration = opts.durationSec == null ? null : opts.durationSec;
+  if (!Number.isFinite(start) || start < 0) throw new Error("start_sec must be 0 or greater");
+  if (end != null && (!Number.isFinite(end) || end <= start)) throw new Error("end_sec must be after start_sec");
+  if (duration != null && (!Number.isFinite(duration) || duration <= 0)) throw new Error("duration_sec must be greater than 0");
+  if (end != null && duration != null && Math.abs(end - start - duration) > 0.05) {
+    throw new Error("end_sec and duration_sec name different lengths");
+  }
+  const length = duration != null ? duration : end != null ? end - start : null;
+  const source = opts.sourceDuration;
+  if (source != null && Number.isFinite(source) && source > 0) {
+    if (start >= source - 0.01) throw new Error("start_sec is past the end of the file");
+    if (length != null && start + length > source + 0.05) throw new Error("the cut runs past the end of the file");
+    if (start <= 0.01 && (length == null || length >= source - 0.05)) return null;
+  } else if (start <= 0 && length == null) {
+    return null;
+  }
+  return { start, length };
 }
 const PROBE_TIMEOUT_MS = 30_000;
 
@@ -772,6 +821,63 @@ export async function executeMediaTool(
         "generate_video only made a 3–10s clip at 16:9 or 9:16. Call fit_video to resize, trim, or loop this id. Call join_videos to put clips in order.",
       placeholder: `{{asset:${id}}}`,
       hint: `Use <video src="{{asset:${id}}}" controls autoplay muted loop></video>`,
+    };
+  }
+
+  if (name === "cut_video") {
+    const filename = claimRel(ctx, String(args.filename ?? `assets/${id}.mp4`), id);
+    const source = resolveSource(ctx, String(args.source ?? args.source_id ?? ""));
+    const probed = await probeSource(source);
+    const span = clipSpan({
+      startSec: args.start_sec == null || args.start_sec === "" ? null : Number(args.start_sec),
+      endSec: args.end_sec == null || args.end_sec === "" ? null : Number(args.end_sec),
+      durationSec: args.duration_sec == null || args.duration_sec === "" ? null : Number(args.duration_sec),
+      sourceDuration: probed.duration,
+    });
+    const absPath = path.join(ctx.stagingDir, filename);
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    if (!span) {
+      if (path.resolve(source) !== path.resolve(absPath)) fs.copyFileSync(source, absPath);
+    } else {
+      const length = span.length ?? Math.max(0.05, (probed.duration ?? span.start) - span.start);
+      const audio = audioMode(args.audio);
+      const keepAudio = audio === "keep" && probed.hasAudio;
+      ctx.onStatus?.(toolStatus(ctx, `cut_video (${id}, ${span.start.toFixed(2)}s + ${length.toFixed(2)}s)…`));
+      const cutTimeoutMs = Math.min(MAX_FIT_SEC * 1000, Math.max(FIT_VIDEO_TIMEOUT_MS, Math.ceil((span.start + length) * 4) * 1000));
+      await withStatusHeartbeat(
+        ctx,
+        `cut_video (${id})`,
+        ffmpegOut(
+          absPath,
+          [
+            "-i",
+            source,
+            "-ss",
+            span.start.toFixed(3),
+            "-t",
+            length.toFixed(3),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            ...(keepAudio ? ["-c:a", "aac"] : ["-an"]),
+          ],
+          cutTimeoutMs,
+        ),
+      );
+    }
+    const out = await probeSource(absPath);
+    remember(ctx, { id, format: "mp4", filename, absPath, embed: "path", mime: "video/mp4" });
+    return {
+      ok: true,
+      id,
+      filename,
+      mime: "video/mp4",
+      width: out.width,
+      height: out.height,
+      duration_sec: out.duration,
+      has_audio: out.hasAudio,
+      bytes: fs.statSync(absPath).size,
     };
   }
 

@@ -21,16 +21,36 @@ const IMAGE_MIME: Record<string, string> = {
   ".webp": "image/webp",
   ".gif": "image/gif",
 };
+const FONT_MIME: Record<string, string> = {
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+};
+const MEDIA_EXT = new Set([
+  ".mp4",
+  ".mov",
+  ".webm",
+  ".m4v",
+  ".mkv",
+  ".avi",
+  ".mp3",
+  ".wav",
+  ".m4a",
+  ".aac",
+  ".ogg",
+  ".flac",
+]);
 /**
  * A guard against inlining something absurd, not a quality rule. A 12 MB photo for a
  * print piece is an ordinary input and is embedded as it is.
  */
 const INLINE_MAX_BYTES = (Number(process.env.INLINE_MAX_MB) || 64) * 1024 * 1024;
 
-/** Text and images are pasted. Video and audio are not markup, so the token is left out. */
+/** Text, images, and fonts are pasted. Video and audio are not markup, so the token is left out. */
 export function canPasteInline(abs: string): boolean {
   const ext = path.extname(abs).toLowerCase();
-  return TEXT_EXT.has(ext) || Boolean(IMAGE_MIME[ext]);
+  return TEXT_EXT.has(ext) || Boolean(IMAGE_MIME[ext]) || Boolean(FONT_MIME[ext]);
 }
 
 /** Throws when a file that would be pasted is over the guard. */
@@ -105,17 +125,20 @@ function inUrlPosition(before: string): boolean {
 }
 
 function expansionFor(abs: string, name: string, asUrl: boolean, noteOwner?: string): string {
+  const ext = path.extname(abs).toLowerCase();
   if (!canPasteInline(abs)) {
-    recordPlatformNote(`{{inline:${name}}} was left out of the markup. A video or an audio file is not pasted.`, noteOwner);
+    const why = MEDIA_EXT.has(ext) ? "A video or an audio file is not pasted." : "That file is not pasted into markup.";
+    recordPlatformNote(`{{inline:${name}}} was left out of the markup. ${why}`, noteOwner);
     return "";
   }
   assertInlinable(abs, name);
-  const ext = path.extname(abs).toLowerCase();
   if (ext === ".svg" && asUrl) {
     return `data:image/svg+xml;base64,${fs.readFileSync(abs).toString("base64")}`;
   }
   if (ext === ".svg") return namespaceSvgIds(fs.readFileSync(abs, "utf8"), idPrefix(name));
   if (TEXT_EXT.has(ext)) return fs.readFileSync(abs, "utf8");
+  const font = FONT_MIME[ext];
+  if (font) return `data:${font};base64,${fs.readFileSync(abs).toString("base64")}`;
   const mime = IMAGE_MIME[ext];
   if (mime) return `data:${mime};base64,${fs.readFileSync(abs).toString("base64")}`;
   throw new Error(`{{inline:${name}}} is not a text file or an image. Place it as an asset instead.`);

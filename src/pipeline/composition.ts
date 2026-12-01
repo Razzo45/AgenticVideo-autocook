@@ -10,7 +10,7 @@ import JSZip from "jszip";
 import PptxGenJS from "pptxgenjs";
 import sharp from "sharp";
 import { z } from "zod";
-import { executeMediaTool, type MediaToolContext } from "../autocook/mediaTools";
+import { clipSpan, executeMediaTool, type MediaToolContext } from "../autocook/mediaTools";
 import { exportPdf } from "../autocook/exportPdf";
 import { withGeminiOwner } from "./geminiAdmission";
 import type { BrainLabel } from "./brainChoice";
@@ -82,6 +82,10 @@ const assetSchema = z.object({
 const clipSchema = z.object({
   prompt: z.string().optional(),
   file: z.string().optional(),
+  /** Where this piece starts in the source file. Default 0. */
+  start_sec: z.number().min(0).optional(),
+  /** Where this piece stops in the source file. Default the end of the file. */
+  end_sec: z.number().positive().optional(),
   duration_sec: z.number().positive().optional(),
   aspect: z.string().optional(),
   references: z.array(z.string()).optional().default([]),
@@ -209,7 +213,7 @@ export function generatorFacts(): string {
   return `Generator and renderer facts:
 - Pictures: the image model chooses its own pixel size; width and height on a source resize the result. References must be pictures (png, jpg, webp, gif, svg).
 - GIF: an SVG drawn as a .gif plays that SVG's animation for one cycle and loops. A still SVG is one frame.
-- Video clips: 3–10 seconds, 16:9 or 9:16. References are pictures only; an attached video can be placed, fitted and joined, not used as generator input. A video prompt is sent as written up to ${VIDEO_PROMPT_MAX_CHARS} characters; a longer prompt is cut there and the cut is recorded with the deliverable.
+- Video clips: 3–10 seconds, 16:9 or 9:16. References are pictures only; an attached video can be placed, cut, fitted and joined, not used as generator input. A placed file plays whole unless that clip names start_sec, end_sec, or duration_sec. A video prompt is sent as written up to ${VIDEO_PROMPT_MAX_CHARS} characters; a longer prompt is cut there and the cut is recorded with the deliverable.
 - A burn is drawn after that footage exists. It is the text, SVG, or still the reply names, for the span the reply names. The picture underneath stays the placed or generated footage.
 - Music prompts: artist names, record labels and "in the style of …" phrases are removed before sending, and "kids"/"children's" are reworded, because the music model refuses them.
 - PDF: HTML prints in Chromium. ${office ? "A pptx prints through LibreOffice." : "A pdf cannot be made from a pptx on this worker (no LibreOffice); write its HTML instead."}
@@ -274,10 +278,11 @@ Optional tool write_svg: when a mark is large (outlined logos, many paths), call
 
 kind "image" — "source" is place, generate, or svg. The file is written in the format its filename names.
 
-kind "video" — "clips" in play order.
-{"file":"<attached filename>"} places an attached clip.
-{"prompt":"<prompt>","duration_sec":<3 to 10>,"aspect":"16:9"|"9:16","references":["<attached picture>"]} generates one (default 5 seconds, 16:9).
-width, height, and duration_sec on the deliverable are the finished file. The platform joins the clips and fits that file, and writes it in the format its filename names.
+kind "video" — "clips" in play order. Each clip is one piece of the finished file.
+{"file":"<attached filename>","start_sec":<seconds>,"end_sec":<seconds>,"duration_sec":<seconds>} plays that span of an attached file.
+start_sec defaults to 0. end_sec defaults to the end of the file. duration_sec is the length of that piece from start_sec. Leave end_sec and duration_sec out to play the file through. The platform does not choose the span.
+{"prompt":"<prompt>","duration_sec":<3 to 10>,"aspect":"16:9"|"9:16","references":["<attached picture>"]} generates one (default 5 seconds, 16:9). start_sec and end_sec on that clip cut the generated piece the same way. duration_sec on a generated clip is how long to generate it.
+width, height, and duration_sec on the deliverable are the finished file. The platform joins the pieces in the order named and fits that file, and writes it in the format its filename names. A finished duration shorter than the join keeps the start of that join and stops. A longer one loops the join. It does not divide that length across the clips.
 "audio":"keep" keeps plate/generator audio through join/fit (only the size/duration/order work you asked for). "audio":"mute" strips audio before that encode. Set this from the job — the platform does not invent mute vs keep.
 "burns" are drawn on that finished footage. Each burn is one of text, an SVG, or a still, for a span of the file. Later burns paint over earlier ones.
 {"text":"<text>","start":<seconds>,"end":<seconds>,"x":<percent>,"y":<percent>,"w":<percent>,"h":<percent>,"size":<pixels>,"bold":<true|false>,"color":"<hex colour>","align":"left"|"center"|"right","font":"<family name>"}
@@ -291,7 +296,7 @@ kind "audio" — attached files play first, then speech, and music is mixed unde
 "music":{"file":"<attached filename>"} or "music":{"prompt":"<prompt>","instrumental":<true|false>,"duration_sec":<seconds>} (default instrumental)
 Mix, optional: "speech_level_db":<dB> on the deliverable, and on music "level_db":<dB> and "until":"speech"|"music"|"longest" (how long the mix runs; default speech). With no level set, speech and music are mixed at equal weight.
 
-Attached files inside your markup — write {{inline:exact-name.svg}} where the file should go, in any HTML or SVG you write. The platform pastes the file there, unchanged. An SVG is pasted as its markup, so your CSS can still size and recolour it. Its ids are prefixed, so the same token may be used several times and two marks never collide. A png or jpg becomes a data: URI for src or url(), and so does an SVG when the token sits inside src="…" or url(…). A video or an audio file is not pasted. That token is left out of the markup. Do not retype the contents of an attached file. Name it.
+Attached files inside your markup — write {{inline:exact-name.svg}} where the file should go, in any HTML or SVG you write. The platform pastes the file there, unchanged. An SVG is pasted as its markup, so your CSS can still size and recolour it. Its ids are prefixed, so the same token may be used several times and two marks never collide. A png or jpg becomes a data: URI for src or url(), and so does an SVG when the token sits inside src="…" or url(…). A ttf, otf, woff, or woff2 becomes a data URI. A video or an audio file is not pasted. That token is left out of the markup. Do not retype the contents of an attached file. Name it.
 
 ${generatorFacts()}
 
@@ -727,6 +732,8 @@ function normalizeDeliverable(raw: unknown, index: number): Record<string, unkno
         return {
           prompt,
           file,
+          start_sec: num(c.start_sec),
+          end_sec: num(c.end_sec),
           duration_sec: num(c.duration_sec),
           aspect: str(c.aspect),
           references: strings(c.references),
@@ -1094,12 +1101,39 @@ async function buildVideo(
     }),
   );
   const audio = item.audio === "mute" ? "mute" : "keep";
-  let currentId = ids[0]!;
-  if (ids.length > 1) {
+  const cutIds = await Promise.all(
+    clips.map(async (clip, index) => {
+      const id = ids[index]!;
+      // A generated clip's duration_sec is how long to generate it. A placed clip's duration_sec is the length of the cut.
+      const span = clipSpan({
+        startSec: clip.start_sec,
+        endSec: clip.end_sec,
+        durationSec: clip.prompt?.trim() ? undefined : clip.duration_sec,
+      });
+      if (!span) return id;
+      const cutId = safeId(`${id}-cut`);
+      await executeMediaTool(
+        "cut_video",
+        {
+          id: cutId,
+          source: id,
+          filename: `slots/${cutId}.mp4`,
+          start_sec: clip.start_sec ?? 0,
+          end_sec: clip.end_sec,
+          duration_sec: clip.prompt?.trim() ? undefined : clip.duration_sec,
+          audio,
+        },
+        ctx,
+      );
+      return cutId;
+    }),
+  );
+  let currentId = cutIds[0]!;
+  if (cutIds.length > 1) {
     const joined = safeId(`${item.id}-joined`);
     await executeMediaTool(
       "join_videos",
-      { id: joined, clips: ids, filename: `slots/${joined}.mp4`, audio, duration_sec: item.duration_sec },
+      { id: joined, clips: cutIds, filename: `slots/${joined}.mp4`, audio, duration_sec: item.duration_sec },
       ctx,
     );
     currentId = joined;

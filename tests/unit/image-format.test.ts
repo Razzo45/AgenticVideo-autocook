@@ -5,7 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import sharp from "sharp";
 import { buildComposition, parseComposition, withoutFolderEntries } from "../../src/pipeline/composition";
-import { sniffImage, svgIntrinsicSize } from "../../src/pipeline/mediaFormat";
+import { convertImage, sniffImage, svgIntrinsicSize } from "../../src/pipeline/mediaFormat";
 import JSZip from "jszip";
 
 const SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="300" height="100"><rect width="300" height="100" fill="#0000ff"/></svg>`;
@@ -88,6 +88,24 @@ describe("picture deliverables are the format their name says", () => {
     assert.equal(sniffImage(Buffer.from("hello")), null);
     assert.deepEqual(svgIntrinsicSize(SVG), { width: 300, height: 100 });
     assert.deepEqual(svgIntrinsicSize(`<svg viewBox="0 0 40 20"/>`), { width: 40, height: 20 });
+  });
+
+  it("draws a still when a pasted picture hangs off the frame and does not fill its box", async () => {
+    const png = await sharp({
+      create: { width: 40, height: 10, channels: 4, background: { r: 220, g: 20, b: 20, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+    const href = `data:image/png;base64,${png.toString("base64")}`;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80"><rect width="100" height="80" fill="#112233"/><image href="${href}" x="-20" y="10" width="80" height="60" preserveAspectRatio="xMidYMid meet"/></svg>`;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "img-hang-"));
+    const src = path.join(dir, "card.svg");
+    const dest = path.join(dir, "card.png");
+    fs.writeFileSync(src, svg);
+    const written = await convertImage(src, dest, "png", { svgImageHrefLimit: 20 });
+    assert.equal(written, dest);
+    const meta = await sharp(dest).metadata();
+    assert.deepEqual([meta.width, meta.height], [100, 80]);
   });
 
   it("zips carry no folder entries", async () => {
