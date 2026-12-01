@@ -16,6 +16,7 @@ import {
   selectClip,
   selectKeyframe,
 } from "@/src/pipeline/orchestrator";
+import { refreshRunSourceUrls } from "@/src/pipeline/inputPrep";
 
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
@@ -32,6 +33,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       useXfade?: boolean;
       shotIndex?: number;
       gate?: "keyframe" | "clip";
+      sources?: { name?: string; url?: string }[];
     }>(req);
     switch (body.action) {
       case "approve_script":
@@ -83,6 +85,14 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       case "retry":
         await retryRun(id);
         break;
+      case "refresh_sources": {
+        const sources = (body.sources ?? []).flatMap((source) =>
+          source?.name?.trim() && source.url?.trim() ? [{ name: source.name.trim(), url: source.url.trim() }] : [],
+        );
+        if (!sources.length) return fail("sources required");
+        await refreshRunSourceUrls(id, sources);
+        break;
+      }
       case "cancel":
         await cancelRun(id, body.comment?.trim() || "Cancelled by operator");
         break;

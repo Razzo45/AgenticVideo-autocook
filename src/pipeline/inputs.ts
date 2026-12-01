@@ -82,6 +82,26 @@ export function assertPublicDownloadUrl(raw: string): string {
   return url.toString();
 }
 
+/** Swap each stored link for the fresh address of the same filename. A file with no fresh link is refused. */
+export function replaceInputSourceUrls(
+  assets: RunInputAsset[],
+  sources: { name: string; url: string }[],
+): RunInputAsset[] {
+  const byName = new Map(sources.map((source) => [source.name.trim().toLowerCase(), assertPublicDownloadUrl(source.url)]));
+  const missing: string[] = [];
+  const next = assets.map((asset) => {
+    if (!asset.sourceUrl) return asset;
+    const url = byName.get(asset.filename.trim().toLowerCase());
+    if (!url) {
+      missing.push(asset.filename);
+      return asset;
+    }
+    return { ...asset, sourceUrl: url };
+  });
+  if (missing.length) throw new Error(`No fresh link for ${missing.join(", ")}`);
+  return next;
+}
+
 function noteFor(kind: InputAssetKind, filename: string): { note?: string } {
   if (kind === "document") return { note: "Document attached — text is extracted before the storyboard." };
   if (kind === "image") {
