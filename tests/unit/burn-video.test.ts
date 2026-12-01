@@ -123,6 +123,30 @@ describe("burns on finished footage", () => {
     assert.ok(early[0]! > 80 && early[1]! < 40, `card 8 ${early.join(",")}`);
   });
 
+  it("draws the footage when a burn starts after it ends", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "burn-late-"));
+    const plate = path.join(dir, "plate.mp4");
+    await ffmpeg(["-f", "lavfi", "-i", "color=c=0x0000cc:s=80x48:d=1:r=25", "-pix_fmt", "yuv420p", plate]);
+    const built = await buildComposition({
+      composition: parseComposition(JSON.stringify({
+        deliverables: [{
+          id: "episode",
+          filename: "Episode.mp4",
+          kind: "video",
+          audio: "mute",
+          clips: [{ file: "plate.mp4" }],
+          burns: [{ svg: `<svg xmlns="http://www.w3.org/2000/svg" width="80" height="48"><rect width="80" height="48" fill="#000000"/></svg>`, start: 5, end: 6 }],
+        }],
+      })),
+      workDir: path.join(dir, "work"),
+      filesByName: new Map([["plate.mp4", plate]]),
+      ownerId: "run_late",
+    });
+    const probed = await probeFile(built[0]!.absPath);
+    assert.ok(probed.duration != null && probed.duration > 0.8 && probed.duration < 1.3);
+    assert.ok(built[0]!.notes?.some((note) => note.includes("after the footage ends")));
+  });
+
   it("rejects a text burn with no size", () => {
     assert.throws(
       () => parseComposition(JSON.stringify({

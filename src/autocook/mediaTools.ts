@@ -25,6 +25,26 @@ import { isStagedMarkupNote } from "../pipeline/stagedMarkup";
 
 const execFileAsync = promisify(execFile);
 
+/** Two ffmpeg or ffprobe processes at a time. A film of many cuts must not spawn one process per cut. */
+const FF_SLOTS = 2;
+let ffActive = 0;
+const ffQueue: Array<() => void> = [];
+
+function withFfSlot<T>(work: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const start = () => {
+      ffActive += 1;
+      work().then(resolve, reject).finally(() => {
+        ffActive -= 1;
+        const next = ffQueue.shift();
+        if (next) next();
+      });
+    };
+    if (ffActive < FF_SLOTS) start();
+    else ffQueue.push(start);
+  });
+}
+
 const IMAGE_MODEL = process.env.PRODUCT_IMAGE_MODEL?.trim() || "gemini-2.5-flash-image";
 
 function requireGeminiKey(): string {
@@ -85,7 +105,7 @@ export const MEDIA_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: "generate_video",
     description:
-      "Generate one MP4. The prompt is sent unchanged up to 6000 characters (a longer prompt is cut there). The generator only accepts 3–10 seconds and aspect 16:9 or 9:16. Call fit_video to resize, pad, crop, trim, or loop that file, and join_videos to play clips in order.",
+      "Generate one MP4. The prompt is sent unchanged up to 6000 characters (a longer prompt is cut there). The generator only accepts 3–10 seconds and aspect 16:9 or 9:16. Call fit_video to resize, pad, crop, or trim that file, and join_videos to play clips in order.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -130,7 +150,7 @@ export const MEDIA_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: "fit_video",
     description:
-      "Resize, pad, crop, trim, or loop an existing MP4. Does not regenerate the picture. Width and height are rounded to even pixels. duration_sec may be longer than 10 by looping, or shorter by trimming. contain pads, cover crops, stretch scales. audio keep preserves source audio; mute strips it before encode.",
+      "Resize, pad, crop, or trim an existing MP4. Does not regenerate the picture. Width and height are rounded to even pixels. A shorter duration_sec keeps the start and stops. A longer one is not filled; the file stays the source. The platform does not repeat it. contain pads, cover crops, stretch scales. audio keep preserves source audio; mute strips it before encode.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -140,7 +160,7 @@ export const MEDIA_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         width: { type: Type.NUMBER },
         height: { type: Type.NUMBER },
         aspect: { type: Type.STRING, description: "Used when width and height are omitted, e.g. 1:1 or 4:5." },
-        duration_sec: { type: Type.NUMBER, description: "Output length. Longer than the source loops it." },
+        duration_sec: { type: Type.NUMBER, description: "Output length. Shorter than the source keeps the start. Longer than the source is not filled." },
         fit: { type: Type.STRING, description: "contain, cover, or stretch. Default contain." },
         pad_color: { type: Type.STRING, description: "Hex color for contain padding, default 000000." },
         audio: {
@@ -491,7 +511,7 @@ async function ffmpeg(args: string[], timeoutMs = FIT_VIDEO_TIMEOUT_MS): Promise
   const owner = currentGeminiOwnerId();
   const signal = owner ? getRunSignal(owner) : undefined;
   try {
-    await withDeadline(
+    await withFfSlot(() => withDeadline(
       execFileAsync("ffmpeg", ["-hide_banner", "-nostdin", "-y", ...args], {
         maxBuffer: 32 * 1024 * 1024,
         windowsHide: true,
@@ -500,7 +520,7 @@ async function ffmpeg(args: string[], timeoutMs = FIT_VIDEO_TIMEOUT_MS): Promise
         signal,
       }),
       { timeoutMs: timeoutMs + 5_000, label: "ffmpeg", signal },
-    );
+    ));
   } catch (err) {
     if (err instanceof PlatformFaultError) throw err;
     const execErr = err as { message?: string; stderr?: string | Buffer; killed?: boolean; code?: string | number };
@@ -545,12 +565,12 @@ async function ffmpegOut(outPath: string, args: string[], timeoutMs = FIT_VIDEO_
 
 async function probeSource(abs: string): Promise<Awaited<ReturnType<typeof probeFile>>> {
   try {
-    return await Promise.race([
+    return await withFfSlot(() => Promise.race([
       probeFile(abs),
       new Promise<never>((_, reject) => {
         setTimeout(() => reject(new Error(`ffprobe timed out after ${PROBE_TIMEOUT_MS / 1000}s`)), PROBE_TIMEOUT_MS);
       }),
-    ]);
+    ]));
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     throw new Error(`cannot probe source: ${message.slice(0, 400)}`);
@@ -818,7 +838,7 @@ export async function executeMediaTool(
       requested_duration_sec: Number.isFinite(askedDuration) ? askedDuration : null,
       requested_aspect: askedAspect,
       limit:
-        "generate_video only made a 3–10s clip at 16:9 or 9:16. Call fit_video to resize, trim, or loop this id. Call join_videos to put clips in order.",
+        "generate_video only made a 3–10s clip at 16:9 or 9:16. Call fit_video to resize or trim this id. Call join_videos to put clips in order.",
       placeholder: `{{asset:${id}}}`,
       hint: `Use <video src="{{asset:${id}}}" controls autoplay muted loop></video>`,
     };
@@ -843,17 +863,18 @@ export async function executeMediaTool(
       const audio = audioMode(args.audio);
       const keepAudio = audio === "keep" && probed.hasAudio;
       ctx.onStatus?.(toolStatus(ctx, `cut_video (${id}, ${span.start.toFixed(2)}s + ${length.toFixed(2)}s)…`));
-      const cutTimeoutMs = Math.min(MAX_FIT_SEC * 1000, Math.max(FIT_VIDEO_TIMEOUT_MS, Math.ceil((span.start + length) * 4) * 1000));
+      // -ss before -i seeks to the previous keyframe and, while re-encoding, discards up to the named start. The span stays the one named.
+      const cutTimeoutMs = Math.min(MAX_FIT_SEC * 1000, Math.max(FIT_VIDEO_TIMEOUT_MS, Math.ceil(length * 8) * 1000));
       await withStatusHeartbeat(
         ctx,
         `cut_video (${id})`,
         ffmpegOut(
           absPath,
           [
-            "-i",
-            source,
             "-ss",
             span.start.toFixed(3),
+            "-i",
+            source,
             "-t",
             length.toFixed(3),
             "-c:v",
@@ -917,30 +938,26 @@ export async function executeMediaTool(
     const absPath = path.join(ctx.stagingDir, filename);
     fs.mkdirSync(path.dirname(absPath), { recursive: true });
     const sourceDur = probedIn.duration ?? 0;
-    const loop = duration != null && sourceDur > 0 && duration > sourceDur + 0.05;
+    // A longer asked length would have to invent frames. The file stays the picture that exists.
+    const longer = duration != null && sourceDur > 0 && duration > sourceDur + 0.05;
+    const cap = longer ? null : duration;
     const resizeNeeded =
       outW !== evenPixels(probedIn.width || outW) ||
       outH !== evenPixels(probedIn.height || outH) ||
-      duration != null ||
-      loop;
+      cap != null;
     const argsFfmpeg = [
-      ...(loop ? ["-stream_loop", "-1"] : []),
       "-i",
       source,
       ...(resizeNeeded
         ? ["-vf", `${scaleFilter(outW, outH, fit, padColor(args.pad_color, "000000"))},setsar=1`]
         : []),
-      ...(duration != null ? ["-t", duration.toFixed(3)] : []),
+      ...(cap != null ? ["-t", cap.toFixed(3)] : []),
       "-c:v",
       resizeNeeded ? "libx264" : "copy",
       ...(resizeNeeded ? ["-pix_fmt", "yuv420p"] : []),
-      ...(keepAudio
-        ? loop
-          ? ["-c:a", resizeNeeded ? "aac" : "copy", "-shortest"]
-          : ["-c:a", resizeNeeded ? "aac" : "copy"]
-        : ["-an"]),
+      ...(keepAudio ? ["-c:a", resizeNeeded ? "aac" : "copy"] : ["-an"]),
     ];
-    const fitTimeoutMs = Math.min(MAX_FIT_SEC * 1000, Math.max(FIT_VIDEO_TIMEOUT_MS, Math.ceil((duration ?? 0) * 4) * 1000));
+    const fitTimeoutMs = Math.min(MAX_FIT_SEC * 1000, Math.max(FIT_VIDEO_TIMEOUT_MS, Math.ceil((cap ?? sourceDur) * 4) * 1000));
     await withStatusHeartbeat(
       ctx,
       `fit_video (${id})`,
