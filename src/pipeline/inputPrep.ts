@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { setRunInputAssets, type RunRow } from "../db";
+import { getRun, setRunInputAssets, type RunRow } from "../db";
 import { brainVisionCompletion } from "./geminiBrain";
 import { BRAIN_MODEL } from "./constants";
 import { isLikelyPresenterStill } from "./autoOptions";
@@ -12,6 +12,7 @@ import {
   isLikelyTitleGraphicAsset,
   isLikelyTrademarkAsset,
   parseRunInputs,
+  replaceInputSourceUrls,
   type RunInputAsset,
 } from "./inputs";
 import { encodeReferenceStill, fileToDataUrl, probeFile } from "./stitch";
@@ -166,4 +167,21 @@ export async function prepareRunInputs(
   const json = JSON.stringify(assets);
   await setRunInputAssets(run.id, json);
   return { ...run, input_assets_json: json };
+}
+
+/** The links stored at cook start expire. A resumed cook needs the current addresses of the same files. */
+export async function refreshRunSourceUrls(runId: string, sources: { name: string; url: string }[]): Promise<number> {
+  const run = await getRun(runId);
+  if (!run) throw new Error("Unknown run");
+  let assets: RunInputAsset[] = [];
+  try {
+    const parsed = JSON.parse(run.input_assets_json || "[]") as RunInputAsset[];
+    if (Array.isArray(parsed)) assets = parsed.filter((asset) => asset?.path && asset.filename);
+  } catch {
+    assets = [];
+  }
+  if (!assets.length) throw new Error("This cook has no task files");
+  const next = replaceInputSourceUrls(assets, sources);
+  await setRunInputAssets(run.id, JSON.stringify(next));
+  return next.length;
 }
