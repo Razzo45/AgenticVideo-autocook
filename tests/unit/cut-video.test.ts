@@ -6,7 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { describe, it } from "node:test";
 import { clipSpan, executeMediaTool, type MediaToolContext } from "../../src/autocook/mediaTools";
-import { parseComposition } from "../../src/pipeline/composition";
+import { buildComposition, parseComposition } from "../../src/pipeline/composition";
 import { probeFile } from "../../src/pipeline/stitch";
 
 const execFileAsync = promisify(execFile);
@@ -69,5 +69,36 @@ describe("a clip span is only what the reply named", () => {
     assert.equal(cut.ok, true);
     const probed = await probeFile(path.join(stagingDir, "slots/piece.mp4"));
     assert.ok(probed.duration != null && probed.duration > 0.3 && probed.duration < 0.55);
+  });
+
+  it("plays the named spans and does not repeat the picture when the finished length is longer", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "autocook-span-"));
+    const source = path.join(root, "wide.mp4");
+    await execFileAsync(
+      "ffmpeg",
+      ["-hide_banner", "-y", "-f", "lavfi", "-i", "color=c=red:s=160x120:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", source],
+      { windowsHide: true, timeout: 30_000 },
+    );
+    const built = await buildComposition({
+      composition: parseComposition(JSON.stringify({
+        deliverables: [{
+          id: "episode",
+          filename: "Episode.mp4",
+          kind: "video",
+          duration_sec: 9,
+          audio: "mute",
+          clips: [
+            { file: "wide.mp4", start_sec: 0.2, end_sec: 0.6 },
+            { file: "wide.mp4", start_sec: 1.1, end_sec: 1.5 },
+          ],
+        }],
+      })),
+      workDir: path.join(root, "work"),
+      filesByName: new Map([["wide.mp4", source]]),
+      ownerId: "run_span",
+    });
+    const probed = await probeFile(built[0]!.absPath);
+    assert.ok(probed.duration != null && probed.duration > 0.6 && probed.duration < 1.2);
+    assert.ok(built[0]!.notes?.some((note) => note.includes("does not repeat")));
   });
 });

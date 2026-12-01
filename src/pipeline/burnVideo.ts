@@ -54,7 +54,11 @@ export async function burnOntoFootage(opts: {
     const where = `${opts.filename} burn ${index + 1}`;
     const start = burn.start ?? 0;
     const end = Math.min(burn.end ?? duration, duration);
-    if (start < 0 || start >= duration) throw new Error(`${where}: start is outside the footage`);
+    if (start >= duration) {
+      recordPlatformNote("A burn starts after the footage ends, so it was not drawn.");
+      continue;
+    }
+    if (start < 0) throw new Error(`${where}: start is outside the footage`);
     if (end <= start) throw new Error(`${where}: end is not after start`);
     const box = burnBox(frameW, frameH, burn);
     const png = path.join(dir, `burn-${index + 1}.png`);
@@ -74,10 +78,14 @@ export async function burnOntoFootage(opts: {
     }
     layers.push({ png, ...box, start, end });
   }
+  fs.mkdirSync(path.dirname(opts.dest), { recursive: true });
+  if (!layers.length) {
+    fs.copyFileSync(opts.footage, opts.dest);
+    return;
+  }
   // One ffmpeg graph dies once it has dozens of inputs. Paint the cards into one overlay, then burn that.
   const fps = probe.fps && probe.fps > 1 ? probe.fps : 24;
   const overlay = await stackBurns(dir, layers, frameW, frameH, duration, fps);
-  fs.mkdirSync(path.dirname(opts.dest), { recursive: true });
   await ffmpeg([
     "-i",
     opts.footage,

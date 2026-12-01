@@ -282,13 +282,13 @@ kind "video" — "clips" in play order. Each clip is one piece of the finished f
 {"file":"<attached filename>","start_sec":<seconds>,"end_sec":<seconds>,"duration_sec":<seconds>} plays that span of an attached file.
 start_sec defaults to 0. end_sec defaults to the end of the file. duration_sec is the length of that piece from start_sec. Leave end_sec and duration_sec out to play the file through. The platform does not choose the span.
 {"prompt":"<prompt>","duration_sec":<3 to 10>,"aspect":"16:9"|"9:16","references":["<attached picture>"]} generates one (default 5 seconds, 16:9). start_sec and end_sec on that clip cut the generated piece the same way. duration_sec on a generated clip is how long to generate it.
-width, height, and duration_sec on the deliverable are the finished file. The platform joins the pieces in the order named and fits that file, and writes it in the format its filename names. A finished duration shorter than the join keeps the start of that join and stops. A longer one loops the join. It does not divide that length across the clips.
+width, height, and duration_sec on the deliverable are the finished file. The platform joins the pieces in the order named and fits that file, and writes it in the format its filename names. A finished duration shorter than the join keeps the start of that join and stops. A longer one is not filled: the file is the clips. The platform does not repeat them. It does not divide that length across the clips.
 "audio":"keep" keeps plate/generator audio through join/fit (only the size/duration/order work you asked for). "audio":"mute" strips audio before that encode. Set this from the job — the platform does not invent mute vs keep.
 "burns" are drawn on that finished footage. Each burn is one of text, an SVG, or a still, for a span of the file. Later burns paint over earlier ones.
 {"text":"<text>","start":<seconds>,"end":<seconds>,"x":<percent>,"y":<percent>,"w":<percent>,"h":<percent>,"size":<pixels>,"bold":<true|false>,"color":"<hex colour>","align":"left"|"center"|"right","font":"<family name>"}
 {"svg":"<svg markup>","start":<seconds>,"end":<seconds>,"x":<percent>,"y":<percent>,"w":<percent>,"h":<percent>}
 {"file":"<attached image>","start":<seconds>,"end":<seconds>,"x":<percent>,"y":<percent>,"w":<percent>,"h":<percent>}
-start defaults to 0 and end to the end of the footage. x and y default to 0. w and h fill the rest of the frame. Text size is pixels and is required for a text burn. Color default FFFFFF. Align default center. Bold default false. A text burn with no font is drawn in the worker's default face. A still is fitted inside its box. An SVG is drawn, then fitted inside its box, on a transparent page.
+start defaults to 0 and end to the end of the footage. x and y default to 0. w and h fill the rest of the frame. Text size is pixels and is required for a text burn. Color default FFFFFF. Align default center. Bold default false. A text burn with no font is drawn in the worker's default face. A still is fitted inside its box. An SVG is drawn, then fitted inside its box, on a transparent page. A burn whose start is after the footage ends is not drawn.
 
 kind "audio" — attached files play first, then speech, and music is mixed under that. The file is written in the format its filename names.
 "places":["<attached filename>"] or "source":{"kind":"place","file":"<attached filename>"}
@@ -1047,6 +1047,22 @@ async function runTool(
   );
 }
 
+/** A fixed number of clips in flight, in order. Many cuts at once exhaust the worker's process slots. */
+async function atOnce<T, R>(items: T[], limit: number, work: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  if (!items.length) return [];
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const runner = async () => {
+    for (;;) {
+      const index = next++;
+      if (index >= items.length) return;
+      out[index] = await work(items[index]!, index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, runner));
+  return out;
+}
+
 async function stagePlaced(
   ctx: MediaToolContext,
   id: string,
@@ -1082,27 +1098,31 @@ async function buildVideo(
       ? `Generating ${generated} clip(s) for ${item.filename}…`
       : `Placing ${clips.length} clip(s) for ${item.filename}…`,
   );
-  const ids = await Promise.all(
-    clips.map(async (clip, index) => {
-      const id = safeId(`${item.id}-clip${index + 1}`);
-      if (!clip.prompt?.trim() && clip.file) {
-        await stagePlaced(ctx, id, clip.file, "mp4");
-        return id;
-      }
-      await runTool(ownerId, id, ctx, "generate_video", {
-        id,
-        prompt: clip.prompt,
-        filename: `slots/${id}.mp4`,
-        duration_sec: clip.duration_sec,
-        aspect: clip.aspect,
-        references: clip.references,
-      });
-      return id;
-    }),
-  );
+  // One copy of each placed file. Each clip then names its own span of that copy.
+  const sourceId = new Map<string, string>();
+  for (const clip of clips) {
+    if (clip.prompt?.trim() || !clip.file?.trim()) continue;
+    const key = clip.file.trim().toLowerCase();
+    if (sourceId.has(key)) continue;
+    const id = safeId(`${item.id}-src${sourceId.size + 1}`);
+    await stagePlaced(ctx, id, clip.file, "mp4");
+    sourceId.set(key, id);
+  }
+  const ids = await atOnce(clips, 2, async (clip, index) => {
+    if (!clip.prompt?.trim() && clip.file) return sourceId.get(clip.file.trim().toLowerCase())!;
+    const id = safeId(`${item.id}-clip${index + 1}`);
+    await runTool(ownerId, id, ctx, "generate_video", {
+      id,
+      prompt: clip.prompt,
+      filename: `slots/${id}.mp4`,
+      duration_sec: clip.duration_sec,
+      aspect: clip.aspect,
+      references: clip.references,
+    });
+    return id;
+  });
   const audio = item.audio === "mute" ? "mute" : "keep";
-  const cutIds = await Promise.all(
-    clips.map(async (clip, index) => {
+  const cutIds = await atOnce(clips, 2, async (clip, index) => {
       const id = ids[index]!;
       // A generated clip's duration_sec is how long to generate it. A placed clip's duration_sec is the length of the cut.
       const span = clipSpan({
@@ -1111,7 +1131,7 @@ async function buildVideo(
         durationSec: clip.prompt?.trim() ? undefined : clip.duration_sec,
       });
       if (!span) return id;
-      const cutId = safeId(`${id}-cut`);
+      const cutId = safeId(`${item.id}-cut${index + 1}`);
       await executeMediaTool(
         "cut_video",
         {
@@ -1126,8 +1146,7 @@ async function buildVideo(
         ctx,
       );
       return cutId;
-    }),
-  );
+  });
   let currentId = cutIds[0]!;
   if (cutIds.length > 1) {
     const joined = safeId(`${item.id}-joined`);
@@ -1141,7 +1160,7 @@ async function buildVideo(
   // Fit when size/duration is set, or when mute must strip audio before deliver.
   if (item.width || item.height || item.duration_sec || audio === "mute") {
     const fitted = safeId(`${item.id}-fitted`);
-    await executeMediaTool(
+    const fittedResult = await executeMediaTool(
       "fit_video",
       {
         id: fitted,
@@ -1156,6 +1175,13 @@ async function buildVideo(
       },
       ctx,
     );
+    const got = typeof fittedResult.duration_sec === "number" ? fittedResult.duration_sec : null;
+    if (item.duration_sec != null && got != null && item.duration_sec > got + 0.05) {
+      recordPlatformNote(
+        "The finished duration is longer than the picture, so the file was not extended. The platform does not repeat it.",
+        `${ownerId}:${safeId(item.id)}`,
+      );
+    }
     currentId = fitted;
   }
   const abs = ctx.staged.get(currentId)?.absPath;
