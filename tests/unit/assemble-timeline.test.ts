@@ -133,4 +133,34 @@ describe("a timeline is the reply's clips, encoded once", () => {
     assert.equal(probed.height, 120);
     assert.ok((probed.duration ?? 0) > 1 && (probed.duration ?? 0) < 1.4, `duration ${probed.duration}`);
   });
+
+  it("keeps the clip that has audio and leaves a silent clip silent", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "assemble-mixed-"));
+    const loud = path.join(dir, "loud.mp4");
+    const quiet = path.join(dir, "quiet.mp4");
+    await ffmpeg([
+      "-f", "lavfi", "-i", "color=c=0xcc3333:s=160x120:d=0.5:r=25",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.5",
+      "-shortest", "-pix_fmt", "yuv420p", "-c:a", "aac", loud,
+    ]);
+    await ffmpeg(["-f", "lavfi", "-i", "color=c=0x3333cc:s=160x120:d=0.5:r=25", "-pix_fmt", "yuv420p", "-an", quiet]);
+    const built = await buildComposition({
+      composition: parseComposition(JSON.stringify({
+        deliverables: [{
+          id: "spot",
+          filename: "Spot.mp4",
+          kind: "video",
+          audio: "keep",
+          clips: [{ file: "loud.mp4" }, { file: "quiet.mp4" }],
+        }],
+      })),
+      workDir: path.join(dir, "work"),
+      filesByName: new Map([["loud.mp4", loud], ["quiet.mp4", quiet]]),
+      ownerId: "run_assemble_mixed",
+    });
+    const probed = await probeFile(built[0]!.absPath);
+    assert.equal(probed.hasAudio, true);
+    assert.ok((probed.duration ?? 0) > 0.8 && (probed.duration ?? 0) < 1.2, `duration ${probed.duration}`);
+    assert.ok(built[0]!.notes?.some((note) => note.includes("had no audio")));
+  });
 });
