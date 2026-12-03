@@ -1234,17 +1234,14 @@ export async function assembleTimeline(
     audio: "keep" | "mute";
     frame: "join" | "fit";
   },
-): Promise<{ absPath: string; duration: number | null }> {
+): Promise<{ absPath: string; duration: number | null; note?: string }> {
   if (!opts.sources.length) throw new Error("a video needs clips");
   const probes: Probe[] = [];
   for (const source of opts.sources) probes.push(await probeSource(source));
   const audioCount = probes.filter((probe) => probe.hasAudio).length;
-  const withAudio = opts.audio !== "mute" && audioCount === probes.length && audioCount > 0;
-  if (opts.audio !== "mute" && audioCount > 0 && audioCount < probes.length) {
-    throw new Error(
-      `join_videos: audio keep requires every clip to have audio, or none — got ${audioCount}/${probes.length}. Set audio to mute to strip, or give every clip audio.`,
-    );
-  }
+  // Keep means keep the audio a clip has. A clip with none stays silent. A reply that
+  // is already written cannot answer the join tool's "make them match" error.
+  const withAudio = opts.audio !== "mute" && audioCount > 0;
   const first = probes[0]!;
   const refW = evenPixels(first.width || 1280);
   const refH = evenPixels(first.height || 720);
@@ -1304,7 +1301,8 @@ export async function assembleTimeline(
         piece.length >= piece.probe.duration - 0.05;
       ctx.onStatus?.(toolStatus(ctx, `placing clip ${index + 1}/${pieces.length}…`));
       const timeoutMs = encodeBudgetMs(piece.length, FIT_VIDEO_TIMEOUT_MS, 20 * 60_000);
-      if (!filter && whole && pieces.length === 1 && (withAudio || !piece.probe.hasAudio)) {
+      const silence = withAudio && !piece.probe.hasAudio;
+      if (!filter && whole && pieces.length === 1 && !silence && (withAudio || !piece.probe.hasAudio)) {
         encoded[index] = piece.source;
         continue;
       }
@@ -1322,9 +1320,12 @@ export async function assembleTimeline(
             piece.start.toFixed(3),
             "-i",
             piece.source,
+            ...(silence ? ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"] : []),
             "-t",
             piece.length.toFixed(3),
             ...(filter ? ["-vf", filter] : []),
+            ...(silence ? ["-map", "0:v", "-map", "1:a"] : []),
+            ...(withAudio && piece.probe.hasAudio ? ["-af", "apad"] : []),
             ...x264DeliveryArgs(),
             ...(many ? ["-r", String(fps), "-video_track_timescale", "90000"] : []),
             ...(withAudio ? ["-c:a", "aac", "-ar", "48000", "-ac", "2"] : ["-an"]),
@@ -1358,7 +1359,13 @@ export async function assembleTimeline(
     }
   }
   const probed = await probeSource(absPath);
-  return { absPath, duration: probed.duration };
+  const silent = pieces.filter((piece) => !piece.probe.hasAudio).length;
+  const heard = pieces.length - silent;
+  const note =
+    withAudio && silent > 0 && heard > 0
+      ? `${silent} of ${pieces.length} clips had no audio. Those spans stay silent. The ${heard === 1 ? "clip that had audio is" : "clips that had audio are"} kept.`
+      : undefined;
+  return { absPath, duration: probed.duration, note };
 }
 
 /** Materialize declarative plan assets (when the brain listed them without calling tools). */

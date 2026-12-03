@@ -1180,6 +1180,7 @@ async function buildVideo(
       audio,
       frame,
     });
+    if (made.note) recordPlatformNote(made.note, `${ownerId}:${safeId(item.id)}`);
     if (item.duration_sec != null && made.duration != null && item.duration_sec > made.duration + 0.05) {
       recordPlatformNote(
         "The finished duration is longer than the picture, so the file was not extended. The platform does not repeat it.",
