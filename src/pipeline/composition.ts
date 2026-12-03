@@ -10,7 +10,7 @@ import JSZip from "jszip";
 import PptxGenJS from "pptxgenjs";
 import sharp from "sharp";
 import { z } from "zod";
-import { clipSpan, executeMediaTool, type MediaToolContext } from "../autocook/mediaTools";
+import { assembleTimeline, clipSpan, executeMediaTool, type MediaToolContext } from "../autocook/mediaTools";
 import { exportPdf } from "../autocook/exportPdf";
 import { withGeminiOwner } from "./geminiAdmission";
 import type { BrainLabel } from "./brainChoice";
@@ -1142,70 +1142,52 @@ async function buildVideo(
     return id;
   });
   const audio = item.audio === "mute" ? "mute" : "keep";
-  const cutIds = await atOnce(clips, 2, async (clip, index) => {
-      const id = ids[index]!;
-      // A generated clip's duration_sec is how long to generate it. A placed clip's duration_sec is the length of the cut.
-      const span = clipSpan({
+  const paths = ids.map((id, index) => {
+    const found = ctx.staged.get(id)?.absPath;
+    if (!found) throw new Error(`${item.filename} clip ${index + 1}: the clip was not staged`);
+    return found;
+  });
+  // A generated clip's duration_sec is how long to generate it. A placed clip's duration_sec is the length of the cut.
+  const spanOf = (clip: (typeof clips)[number]) =>
+    clipSpan({
+      startSec: clip.start_sec,
+      endSec: clip.end_sec,
+      durationSec: clip.prompt?.trim() ? undefined : clip.duration_sec,
+    });
+  const untouched =
+    clips.length === 1 &&
+    !spanOf(clips[0]!) &&
+    !item.width &&
+    !item.height &&
+    item.duration_sec == null &&
+    audio !== "mute";
+  let abs = paths[0]!;
+  if (!untouched) {
+    const frame = item.width || item.height || item.duration_sec != null || audio === "mute" ? "fit" : "join";
+    const made = await assembleTimeline(ctx, {
+      id: safeId(item.id),
+      sources: paths,
+      spans: clips.map((clip) => ({
         startSec: clip.start_sec,
         endSec: clip.end_sec,
         durationSec: clip.prompt?.trim() ? undefined : clip.duration_sec,
-      });
-      if (!span) return id;
-      const cutId = safeId(`${item.id}-cut${index + 1}`);
-      await executeMediaTool(
-        "cut_video",
-        {
-          id: cutId,
-          source: id,
-          filename: `slots/${cutId}.mp4`,
-          start_sec: clip.start_sec ?? 0,
-          end_sec: clip.end_sec,
-          duration_sec: clip.prompt?.trim() ? undefined : clip.duration_sec,
-          audio,
-        },
-        ctx,
-      );
-      return cutId;
-  });
-  let currentId = cutIds[0]!;
-  if (cutIds.length > 1) {
-    const joined = safeId(`${item.id}-joined`);
-    await executeMediaTool(
-      "join_videos",
-      { id: joined, clips: cutIds, filename: `slots/${joined}.mp4`, audio, duration_sec: item.duration_sec },
-      ctx,
-    );
-    currentId = joined;
-  }
-  // Fit when size/duration is set, or when mute must strip audio before deliver.
-  if (item.width || item.height || item.duration_sec || audio === "mute") {
-    const fitted = safeId(`${item.id}-fitted`);
-    const fittedResult = await executeMediaTool(
-      "fit_video",
-      {
-        id: fitted,
-        source: currentId,
-        filename: `slots/${fitted}.mp4`,
-        width: item.width,
-        height: item.height,
-        duration_sec: item.duration_sec,
-        fit: item.fit,
-        pad_color: item.pad_color,
-        audio,
-      },
-      ctx,
-    );
-    const got = typeof fittedResult.duration_sec === "number" ? fittedResult.duration_sec : null;
-    if (item.duration_sec != null && got != null && item.duration_sec > got + 0.05) {
+      })),
+      width: item.width,
+      height: item.height,
+      durationSec: item.duration_sec,
+      fit: item.fit,
+      padColor: item.pad_color,
+      audio,
+      frame,
+    });
+    if (item.duration_sec != null && made.duration != null && item.duration_sec > made.duration + 0.05) {
       recordPlatformNote(
         "The finished duration is longer than the picture, so the file was not extended. The platform does not repeat it.",
         `${ownerId}:${safeId(item.id)}`,
       );
     }
-    currentId = fitted;
+    abs = made.absPath;
   }
-  const abs = ctx.staged.get(currentId)?.absPath;
-  if (!abs) throw new Error(`${item.filename}: video was not produced`);
   if (!item.burns?.length) return abs;
   const burned = path.join(ctx.stagingDir, "slots", `${safeId(item.id)}-burned.mp4`);
   onStatus?.(`Burning ${item.burns.length} layer(s) onto ${item.filename}…`);
