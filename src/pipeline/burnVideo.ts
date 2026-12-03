@@ -12,6 +12,7 @@ import { convertImage } from "./mediaFormat";
 import { prepareFonts, substitutionNote } from "./fontFetch";
 import { recordPlatformNote } from "./platformNotes";
 import { probeFile } from "./stitch";
+import { encodeBudgetMs, x264DeliveryArgs } from "./videoEncode";
 
 const execFileAsync = promisify(execFile);
 
@@ -86,29 +87,35 @@ export async function burnOntoFootage(opts: {
   // One ffmpeg graph dies once it has dozens of inputs. Paint the cards into one overlay, then burn that.
   const fps = probe.fps && probe.fps > 1 ? probe.fps : 24;
   const overlay = await stackBurns(dir, layers, frameW, frameH, duration, fps);
-  await ffmpeg([
-    "-i",
-    opts.footage,
-    "-i",
-    overlay,
-    "-filter_complex",
-    "[1:v]format=rgba[b];[0:v][b]overlay=format=auto[vout]",
-    "-map",
-    "[vout]",
-    ...(probe.hasAudio ? ["-map", "0:a", "-c:a", "copy"] : ["-an"]),
-    "-c:v",
-    "libx264",
-    "-pix_fmt",
-    "yuv420p",
-    "-t",
-    duration.toFixed(3),
-    opts.dest,
-  ]);
+  await ffmpeg(
+    [
+      "-threads",
+      "2",
+      "-i",
+      opts.footage,
+      "-i",
+      overlay,
+      "-filter_complex",
+      "[1:v]format=rgba[b];[0:v][b]overlay=format=auto:eof_action=pass[vout]",
+      "-map",
+      "[vout]",
+      ...(probe.hasAudio ? ["-map", "0:a", "-c:a", "copy"] : ["-an"]),
+      ...x264DeliveryArgs(),
+      "-t",
+      duration.toFixed(3),
+      opts.dest,
+    ],
+    encodeBudgetMs(duration, 10 * 60_000, 50 * 60_000),
+  );
 }
 
 type BurnLayer = { png: string; x: number; y: number; w: number; h: number; start: number; end: number };
 
-/** Paint every burn into one alpha movie. Later burns cover earlier ones where their spans overlap. */
+/**
+ * Paint every burn into one alpha movie. Later burns cover earlier ones where their spans overlap.
+ * One still is held for each run of frames that shows the same cards. A frame file per tick of a
+ * long 4K timeline does not finish on the worker, and one graph of dozens of inputs dies outright.
+ */
 async function stackBurns(
   dir: string,
   layers: BurnLayer[],
@@ -117,8 +124,7 @@ async function stackBurns(
   duration: number,
   fps: number,
 ): Promise<string> {
-  const frameCount = Math.max(1, Math.ceil((duration - 1e-6) * fps));
-  const segments: Array<{ png: string; frames: number }> = [];
+  const spans = frameSpans(layers, duration, fps);
   let blank: string | null = null;
   const blankPng = async (): Promise<string> => {
     if (!blank) {
@@ -131,39 +137,55 @@ async function stackBurns(
     }
     return blank;
   };
+  const pngs: string[] = [];
+  for (const span of spans) pngs.push(await segmentPng(dir, pngs.length, span.layers, frameW, frameH, blankPng));
+  const groups: string[] = [];
+  const batch = 6;
+  for (let start = 0; start < spans.length; start += batch) {
+    const dest = path.join(dir, `overlay-${groups.length}.mov`);
+    await holdSpans(
+      pngs.slice(start, start + batch),
+      spans.slice(start, start + batch).map((span) => span.frames),
+      fps,
+      dest,
+    );
+    groups.push(dest);
+  }
+  if (groups.length === 1) return groups[0]!;
+  const quote = (file: string) => file.replace(/\\/g, "/").replace(/'/g, "'\\''");
+  const list = path.join(dir, "overlay.txt");
+  fs.writeFileSync(list, ["ffconcat version 1.0", ...groups.map((file) => `file '${quote(file)}'`)].join("\n"));
+  const overlay = path.join(dir, "overlay.mov");
+  await ffmpeg(["-f", "concat", "-safe", "0", "-i", list, "-c", "copy", overlay], 5 * 60_000);
+  return overlay;
+}
+
+/** Runs of footage frames whose burns do not change. The hold is an exact frame count. */
+function frameSpans(layers: BurnLayer[], duration: number, fps: number): Array<{ layers: BurnLayer[]; frames: number }> {
+  const frameCount = Math.max(1, Math.ceil((duration - 1e-6) * fps));
+  const spans: Array<{ layers: BurnLayer[]; frames: number }> = [];
   let frame = 0;
   while (frame < frameCount) {
     const active = activeAt(layers, frame / fps);
     let next = frame + 1;
     while (next < frameCount && sameLayers(active, activeAt(layers, next / fps))) next += 1;
-    const png = await segmentPng(dir, segments.length, active, frameW, frameH, blankPng);
-    segments.push({ png, frames: next - frame });
+    spans.push({ layers: active, frames: next - frame });
     frame = next;
   }
-  // One file per frame, linked back at the still for that span. The image reader then
-  // keeps each card on screen for the frames the reply named, without a second graph of inputs.
-  let frameNo = 0;
-  for (const segment of segments) {
-    for (let i = 0; i < segment.frames; i += 1) {
-      const named = path.join(dir, `frame-${String(frameNo).padStart(6, "0")}.png`);
-      frameNo += 1;
-      try {
-        fs.linkSync(segment.png, named);
-      } catch {
-        fs.copyFileSync(segment.png, named);
-      }
-    }
+  return spans;
+}
+
+async function holdSpans(pngs: string[], frames: number[], fps: number, dest: string): Promise<void> {
+  const args: string[] = ["-threads", "2"];
+  const chains: string[] = [];
+  for (let index = 0; index < pngs.length; index += 1) {
+    args.push("-loop", "1", "-framerate", String(fps), "-t", (frames[index]! / fps).toFixed(6), "-i", pngs[index]!);
+    chains.push(`[${index}:v]format=rgba,setsar=1,setpts=PTS-STARTPTS[v${index}]`);
   }
-  const overlay = path.join(dir, "overlay.mov");
-  await ffmpeg([
-    "-framerate", String(fps),
-    "-start_number", "0",
-    "-i", path.join(dir, "frame-%06d.png"),
-    "-c:v", "qtrle",
-    "-pix_fmt", "argb",
-    overlay,
-  ]);
-  return overlay;
+  const labels = pngs.map((_, index) => `[v${index}]`).join("");
+  const graph = pngs.length === 1 ? "[0:v]format=rgba,setsar=1[v]" : `${chains.join(";")};${labels}concat=n=${pngs.length}:v=1:a=0[v]`;
+  args.push("-filter_complex", graph, "-map", "[v]", "-r", String(fps), "-c:v", "qtrle", "-pix_fmt", "argb", dest);
+  await ffmpeg(args, 10 * 60_000);
 }
 
 function activeAt(layers: BurnLayer[], t: number): BurnLayer[] {
@@ -342,17 +364,19 @@ function hex6(value: string | undefined): string {
   return "FFFFFF";
 }
 
-async function ffmpeg(args: string[]): Promise<void> {
+async function ffmpeg(args: string[], timeoutMs = 10 * 60_000): Promise<void> {
   try {
     await execFileAsync("ffmpeg", ["-hide_banner", "-nostdin", "-y", ...args], {
       maxBuffer: 32 * 1024 * 1024,
       windowsHide: true,
-      timeout: 10 * 60_000,
+      timeout: timeoutMs,
       killSignal: "SIGKILL",
     });
   } catch (err) {
     const execErr = err as { message?: string; stderr?: Buffer | string; killed?: boolean; code?: string | number };
-    if (execErr.killed || execErr.code === "ETIMEDOUT") throw new Error("ffmpeg timed out after 600s");
+    if (execErr.killed || execErr.code === "ETIMEDOUT") {
+      throw new Error(`ffmpeg timed out after ${Math.round(timeoutMs / 1000)}s`);
+    }
     const stderr = Buffer.isBuffer(execErr.stderr) ? execErr.stderr.toString("utf8") : String(execErr.stderr ?? "");
     const detail = stderr.trim() || (err instanceof Error ? err.message : String(err));
     throw new Error(`ffmpeg failed: ${detail.slice(-500)}`);

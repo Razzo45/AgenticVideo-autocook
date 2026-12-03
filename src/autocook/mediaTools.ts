@@ -22,6 +22,7 @@ import type { HtmlMediaAsset } from "../pipeline/schemaDocs";
 import type { BrainLabel } from "../pipeline/brainChoice";
 import { probeFile } from "../pipeline/stitch";
 import { isStagedMarkupNote } from "../pipeline/stagedMarkup";
+import { encodeBudgetMs, x264DeliveryArgs } from "../pipeline/videoEncode";
 
 const execFileAsync = promisify(execFile);
 
@@ -383,6 +384,83 @@ function evenPixels(n: number): number {
   return Math.min(7680, Math.max(2, even));
 }
 
+/**
+ * The frame fit_video writes when the reply names a size, and the 16:9 frame it writes
+ * when a fit runs without one. Both sides are even, which is what the encoder accepts.
+ */
+export function deliveryFrame(opts: {
+  width?: number | null;
+  height?: number | null;
+  sourceWidth: number;
+  sourceHeight: number;
+  aspect?: string | null;
+}): { width: number; height: number } {
+  let width = Number(opts.width);
+  let height = Number(opts.height);
+  if (!(width > 0 && height > 0)) {
+    const ratio = String(opts.aspect ?? "16:9").trim();
+    const [aw, ah] = ratio.split(":").map((part) => Number(part));
+    const longSide = Math.max(opts.sourceWidth || 1280, opts.sourceHeight || 720, 2);
+    if (aw > 0 && ah > 0) {
+      if (aw >= ah) {
+        width = longSide;
+        height = Math.round((longSide * ah) / aw);
+      } else {
+        height = longSide;
+        width = Math.round((longSide * aw) / ah);
+      }
+    } else {
+      width = opts.sourceWidth || 1280;
+      height = opts.sourceHeight || 720;
+    }
+  }
+  return { width: evenPixels(Math.round(width)), height: evenPixels(Math.round(height)) };
+}
+
+/**
+ * Lengths to encode, in order. A finished duration shorter than the clips ends the
+ * last one early and drops the rest. A longer duration does not add pictures.
+ */
+export function clipBudget(lengths: number[], durationSec: number | null | undefined): number[] {
+  if (durationSec == null || !Number.isFinite(durationSec) || durationSec <= 0) return lengths;
+  const total = lengths.reduce((sum, length) => sum + length, 0);
+  if (total <= durationSec + 0.05) return lengths;
+  const out: number[] = [];
+  let left = durationSec;
+  for (const length of lengths) {
+    if (left <= 0.01) break;
+    const take = Math.min(length, left);
+    out.push(take);
+    left -= take;
+  }
+  return out;
+}
+
+/**
+ * One clip, as the join would normalize it and as the fit would then frame it.
+ * A single clip has no join. Returns null when nothing about the frame changes.
+ */
+export function finishedClipFilter(opts: {
+  fps?: number | null;
+  normalize?: { width: number; height: number } | null;
+  fit?: { width: number; height: number; mode: "contain" | "cover" | "stretch"; pad: string } | null;
+}): string | null {
+  const parts: string[] = [];
+  if (opts.fps != null && opts.fps > 0) parts.push(`fps=${opts.fps}`);
+  if (opts.normalize && opts.normalize.width > 0 && opts.normalize.height > 0) {
+    const { width, height } = opts.normalize;
+    parts.push(
+      `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=0x000000,setsar=1`,
+    );
+  }
+  if (opts.fit) {
+    parts.push(`${scaleFilter(opts.fit.width, opts.fit.height, opts.fit.mode, opts.fit.pad)},setsar=1`);
+  }
+  if (!parts.length) return null;
+  parts.push("format=yuv420p", "setpts=PTS-STARTPTS");
+  return parts.join(",");
+}
+
 function scaleFilter(width: number, height: number, fit: "contain" | "cover" | "stretch", color: string): string {
   if (fit === "stretch") return `scale=${width}:${height}`;
   if (fit === "cover") {
@@ -556,7 +634,7 @@ async function ffmpeg(args: string[], timeoutMs = FIT_VIDEO_TIMEOUT_MS): Promise
       .slice(-8)
       .join(" | ");
     const msg = execErr.message ?? String(err);
-    throw new Error(`ffmpeg failed: ${(tail || msg).slice(0, 800)}`);
+    throw new Error(`ffmpeg failed: ${(tail || msg).slice(-800)}`);
   }
 }
 
@@ -881,23 +959,22 @@ export async function executeMediaTool(
       const keepAudio = audio === "keep" && probed.hasAudio;
       ctx.onStatus?.(toolStatus(ctx, `cut_video (${id}, ${span.start.toFixed(2)}s + ${length.toFixed(2)}s)…`));
       // -ss before -i seeks to the previous keyframe and, while re-encoding, discards up to the named start. The span stays the one named.
-      const cutTimeoutMs = Math.min(MAX_FIT_SEC * 1000, Math.max(FIT_VIDEO_TIMEOUT_MS, Math.ceil(length * 8) * 1000));
+      const cutTimeoutMs = Math.min(MAX_FIT_SEC * 1000, encodeBudgetMs(length, FIT_VIDEO_TIMEOUT_MS, 30 * 60_000));
       await withStatusHeartbeat(
         ctx,
         `cut_video (${id})`,
         ffmpegOut(
           absPath,
           [
+            "-threads",
+            "2",
             "-ss",
             span.start.toFixed(3),
             "-i",
             source,
             "-t",
             length.toFixed(3),
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
+            ...x264DeliveryArgs(),
             ...(keepAudio ? ["-c:a", "aac"] : ["-an"]),
           ],
           cutTimeoutMs,
@@ -966,27 +1043,15 @@ export async function executeMediaTool(
     const source = resolveSource(ctx, String(args.source ?? args.source_id ?? ""));
     const probedIn = await probeSource(source);
     const fit = fitMode(args.fit);
-    let width = Number(args.width);
-    let height = Number(args.height);
-    if (!(width > 0 && height > 0)) {
-      const ratio = String(args.aspect ?? "16:9").trim();
-      const [aw, ah] = ratio.split(":").map((part) => Number(part));
-      const longSide = Math.max(probedIn.width || 1280, probedIn.height || 720, 2);
-      if (aw > 0 && ah > 0) {
-        if (aw >= ah) {
-          width = longSide;
-          height = Math.round((longSide * ah) / aw);
-        } else {
-          height = longSide;
-          width = Math.round((longSide * aw) / ah);
-        }
-      } else {
-        width = probedIn.width || 1280;
-        height = probedIn.height || 720;
-      }
-    }
-    const outW = evenPixels(Math.round(width));
-    const outH = evenPixels(Math.round(height));
+    const frame = deliveryFrame({
+      width: Number(args.width),
+      height: Number(args.height),
+      sourceWidth: probedIn.width,
+      sourceHeight: probedIn.height,
+      aspect: args.aspect == null ? "16:9" : String(args.aspect),
+    });
+    const outW = frame.width;
+    const outH = frame.height;
     const duration = args.duration_sec == null || args.duration_sec === "" ? null : Number(args.duration_sec);
     if (duration != null && (!Number.isFinite(duration) || duration <= 0 || duration > MAX_FIT_SEC)) {
       throw new Error(`duration_sec must be between 0 and ${MAX_FIT_SEC}`);
@@ -1011,12 +1076,10 @@ export async function executeMediaTool(
         ? ["-vf", `${scaleFilter(outW, outH, fit, padColor(args.pad_color, "000000"))},setsar=1`]
         : []),
       ...(cap != null ? ["-t", cap.toFixed(3)] : []),
-      "-c:v",
-      resizeNeeded ? "libx264" : "copy",
-      ...(resizeNeeded ? ["-pix_fmt", "yuv420p"] : []),
+      ...(resizeNeeded ? x264DeliveryArgs() : ["-c:v", "copy"]),
       ...(keepAudio ? ["-c:a", resizeNeeded ? "aac" : "copy"] : ["-an"]),
     ];
-    const fitTimeoutMs = Math.min(MAX_FIT_SEC * 1000, Math.max(FIT_VIDEO_TIMEOUT_MS, Math.ceil((cap ?? sourceDur) * 4) * 1000));
+    const fitTimeoutMs = Math.min(MAX_FIT_SEC * 1000, encodeBudgetMs(cap ?? sourceDur, FIT_VIDEO_TIMEOUT_MS, 50 * 60_000));
     await withStatusHeartbeat(
       ctx,
       `fit_video (${id})`,
@@ -1042,12 +1105,12 @@ export async function executeMediaTool(
   if (name === "join_videos") {
     const clips = Array.isArray(args.clips) ? args.clips.map((clip) => String(clip)) : [];
     if (clips.length < 2) throw new Error("join_videos needs at least 2 clips");
-    // One ffmpeg graph stays at 12 inputs. A longer film is joined in groups, then those groups are joined.
-    if (clips.length > 12) {
+    // One graph of a dozen 4K decoders is killed before it finishes. Four at a time is the same join.
+    if (clips.length > 4) {
       const parts: string[] = [];
       const stem = id.replace(/[^\w.-]+/g, "_").slice(0, 40) || "join";
-      for (let i = 0; i < clips.length; i += 12) {
-        const batch = clips.slice(i, i + 12);
+      for (let i = 0; i < clips.length; i += 4) {
+        const batch = clips.slice(i, i + 4);
         if (batch.length === 1) {
           parts.push(batch[0]!);
           continue;
@@ -1077,7 +1140,7 @@ export async function executeMediaTool(
     const totalSec = probes.reduce((sum, probe) => sum + (probe.duration && probe.duration > 0 ? probe.duration : 10), 0);
     // The finished length is applied here. Encoding every full camera and trimming afterwards repeats the same footage for nothing.
     const stopAt = joinEncodeSeconds(totalSec, args.duration_sec);
-    const joinTimeoutMs = Math.min(60 * 60_000, Math.max(JOIN_VIDEOS_TIMEOUT_MS, Math.ceil((stopAt ?? totalSec) * 4) * 1000));
+    const joinTimeoutMs = Math.min(50 * 60_000, encodeBudgetMs(stopAt ?? totalSec, JOIN_VIDEOS_TIMEOUT_MS, 50 * 60_000));
     const audio = audioMode(args.audio);
     const audioCount = probes.filter((probe) => probe.hasAudio).length;
     let withAudio = false;
@@ -1112,10 +1175,7 @@ export async function executeMediaTool(
           "-map",
           "[v]",
           ...(withAudio ? ["-map", "[a]", "-c:a", "aac", "-ar", "48000", "-ac", "2"] : ["-an"]),
-          "-c:v",
-          "libx264",
-          "-pix_fmt",
-          "yuv420p",
+          ...x264DeliveryArgs(),
           "-r",
           String(fps),
           ...(stopAt != null ? ["-t", stopAt.toFixed(3)] : []),
@@ -1141,6 +1201,164 @@ export async function executeMediaTool(
   }
 
   throw new Error(`Unknown media tool: ${name}`);
+}
+
+export type TimelineSpan = {
+  startSec?: number | null;
+  endSec?: number | null;
+  durationSec?: number | null;
+};
+
+function concatScript(files: string[]): string {
+  const quote = (file: string) => file.replace(/\\/g, "/").replace(/'/g, "'\\''");
+  return ["ffconcat version 1.0", ...files.map((file) => `file '${quote(file)}'`)].join("\n");
+}
+
+/**
+ * Build one video from the reply's clips.
+ * Each clip is encoded once, at the frame the join and the fit would have reached,
+ * and the pieces are copied together. Encoding the camera files at source size and
+ * then again for the join does not finish on the worker.
+ */
+export async function assembleTimeline(
+  ctx: MediaToolContext,
+  opts: {
+    id: string;
+    sources: string[];
+    spans: TimelineSpan[];
+    width?: number | null;
+    height?: number | null;
+    durationSec?: number | null;
+    fit?: unknown;
+    padColor?: unknown;
+    audio: "keep" | "mute";
+    frame: "join" | "fit";
+  },
+): Promise<{ absPath: string; duration: number | null }> {
+  if (!opts.sources.length) throw new Error("a video needs clips");
+  const probes = [];
+  for (const source of opts.sources) probes.push(await probeSource(source));
+  const audioCount = probes.filter((probe) => probe.hasAudio).length;
+  const withAudio = opts.audio !== "mute" && audioCount === probes.length && audioCount > 0;
+  if (opts.audio !== "mute" && audioCount > 0 && audioCount < probes.length) {
+    throw new Error(
+      `join_videos: audio keep requires every clip to have audio, or none — got ${audioCount}/${probes.length}. Set audio to mute to strip, or give every clip audio.`,
+    );
+  }
+  const first = probes[0]!;
+  const refW = evenPixels(first.width || 1280);
+  const refH = evenPixels(first.height || 720);
+  const fps = first.fps && first.fps > 0 ? Math.round(first.fps * 1000) / 1000 : 24;
+  const many = opts.sources.length > 1;
+  const fitted =
+    opts.frame === "fit"
+      ? deliveryFrame({ width: opts.width, height: opts.height, sourceWidth: refW, sourceHeight: refH })
+      : { width: refW, height: refH };
+  const mode = fitMode(opts.fit);
+  const pad = padColor(opts.padColor, "000000");
+  const resolved = opts.sources.map((source, index) => {
+    const probe = probes[index]!;
+    const asked = opts.spans[index] ?? {};
+    const span = clipSpan({
+      startSec: asked.startSec,
+      endSec: asked.endSec,
+      durationSec: asked.durationSec,
+      sourceDuration: probe.duration,
+    });
+    const start = span?.start ?? 0;
+    const length = span?.length ?? (probe.duration != null && probe.duration > start ? probe.duration - start : null);
+    if (length == null || !(length > 0)) throw new Error("the clip has no duration");
+    return { source, start, length, probe };
+  });
+  const budget = clipBudget(
+    resolved.map((piece) => piece.length),
+    opts.durationSec,
+  );
+  const pieces = budget.map((length, index) => ({ ...resolved[index]!, length }));
+  const dir = path.join(ctx.stagingDir, "slots");
+  fs.mkdirSync(dir, { recursive: true });
+  const stem = opts.id.replace(/[^\w.-]+/g, "_").slice(0, 40) || "film";
+  const encoded = new Array<string>(pieces.length);
+  let cursor = 0;
+  const encodeOne = async () => {
+    for (;;) {
+      const index = cursor++;
+      if (index >= pieces.length) return;
+      const piece = pieces[index]!;
+      const dest = path.join(dir, `${stem}-p${index + 1}.mp4`);
+      const sourceW = evenPixels(piece.probe.width || fitted.width);
+      const sourceH = evenPixels(piece.probe.height || fitted.height);
+      const baseW = many ? refW : sourceW;
+      const baseH = many ? refH : sourceH;
+      const filter = finishedClipFilter({
+        fps: many ? fps : null,
+        normalize: many ? { width: refW, height: refH } : null,
+        fit:
+          fitted.width !== baseW || fitted.height !== baseH
+            ? { width: fitted.width, height: fitted.height, mode, pad }
+            : null,
+      });
+      const whole =
+        piece.start <= 0.01 &&
+        piece.probe.duration != null &&
+        piece.length >= piece.probe.duration - 0.05;
+      ctx.onStatus?.(toolStatus(ctx, `placing clip ${index + 1}/${pieces.length}…`));
+      const timeoutMs = encodeBudgetMs(piece.length, FIT_VIDEO_TIMEOUT_MS, 20 * 60_000);
+      if (!filter && whole && pieces.length === 1 && (withAudio || !piece.probe.hasAudio)) {
+        encoded[index] = piece.source;
+        continue;
+      }
+      await withStatusHeartbeat(
+        ctx,
+        `placing clip ${index + 1}/${pieces.length}`,
+        ffmpegOut(
+          dest,
+          [
+            "-threads",
+            "2",
+            "-filter_threads",
+            "2",
+            "-ss",
+            piece.start.toFixed(3),
+            "-i",
+            piece.source,
+            "-t",
+            piece.length.toFixed(3),
+            ...(filter ? ["-vf", filter] : []),
+            ...x264DeliveryArgs(),
+            ...(many ? ["-r", String(fps), "-video_track_timescale", "90000"] : []),
+            ...(withAudio ? ["-c:a", "aac", "-ar", "48000", "-ac", "2"] : ["-an"]),
+          ],
+          timeoutMs,
+        ),
+      );
+      encoded[index] = dest;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(2, pieces.length) }, () => encodeOne()));
+  const absPath = path.join(dir, `${stem}.mp4`);
+  if (encoded.length === 1) {
+    const only = encoded[0]!;
+    if (path.resolve(only) !== path.resolve(absPath)) {
+      if (only.endsWith(`${stem}-p1.mp4`)) fs.renameSync(only, absPath);
+      else fs.copyFileSync(only, absPath);
+    }
+  } else {
+    const list = path.join(dir, `${stem}.txt`);
+    fs.writeFileSync(list, concatScript(encoded));
+    try {
+      await ffmpegOut(
+        absPath,
+        ["-f", "concat", "-safe", "0", "-i", list, "-c", "copy", "-movflags", "+faststart"],
+        encodeBudgetMs(budget.reduce((sum, length) => sum + length, 0), 60_000, 10 * 60_000),
+      );
+    } finally {
+      fs.rmSync(list, { force: true });
+      for (const file of encoded) fs.rmSync(file, { force: true });
+    }
+  }
+  const probed = await probeSource(absPath);
+  return { absPath, duration: probed.duration };
 }
 
 /** Materialize declarative plan assets (when the brain listed them without calling tools). */
