@@ -20,7 +20,7 @@ import {
 } from "../pipeline/runControl";
 import type { HtmlMediaAsset } from "../pipeline/schemaDocs";
 import type { BrainLabel } from "../pipeline/brainChoice";
-import { probeFile } from "../pipeline/stitch";
+import { probeFile, type Probe } from "../pipeline/stitch";
 import { isStagedMarkupNote } from "../pipeline/stagedMarkup";
 import { encodeBudgetMs, x264DeliveryArgs } from "../pipeline/videoEncode";
 
@@ -1236,7 +1236,7 @@ export async function assembleTimeline(
   },
 ): Promise<{ absPath: string; duration: number | null }> {
   if (!opts.sources.length) throw new Error("a video needs clips");
-  const probes = [];
+  const probes: Probe[] = [];
   for (const source of opts.sources) probes.push(await probeSource(source));
   const audioCount = probes.filter((probe) => probe.hasAudio).length;
   const withAudio = opts.audio !== "mute" && audioCount === probes.length && audioCount > 0;
