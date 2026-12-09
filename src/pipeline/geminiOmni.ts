@@ -405,7 +405,10 @@ async function generateOmniVideoAdmitted(opts: Parameters<typeof generateOmniVid
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (/timed out after|Cook cancelled/i.test(msg)) throw err;
-      const blocked = /input blocked|content_blocked|prohibited use|sensitive words|request blocked|safety violation/i.test(msg);
+      const blocked =
+        /input blocked|content_blocked|prohibited use|sensitive words|request blocked|safety violation/i.test(msg) ||
+        // Stale Files API / interaction URIs often surface as generic not_found on submit.
+        (/not_found|requested entity was not found/i.test(msg) && (uploadedVideos.length > 0 || (opts.referenceImagePaths?.length ?? 0) > 0 || Boolean(opts.firstFramePath)));
       if (!blocked) throw err;
 
       // Plate video / reference stills often trip Google's filter (reported as "prompt").
@@ -445,7 +448,11 @@ async function generateOmniVideoAdmitted(opts: Parameters<typeof generateOmniVid
           interaction = await submit(imageOnly, "image_to_video", "Gemini Omni I2V fallback");
         } catch (i2vErr) {
           const i2vMsg = i2vErr instanceof Error ? i2vErr.message : String(i2vErr);
-          if (!/input blocked|content_blocked|prohibited use|sensitive words|request blocked|safety violation/i.test(i2vMsg)) {
+          if (
+            !/input blocked|content_blocked|prohibited use|sensitive words|request blocked|safety violation|not_found|requested entity was not found/i.test(
+              i2vMsg,
+            )
+          ) {
             throw i2vErr;
           }
           opts.onStatus?.("Omni I2V also blocked — retrying shortened text-only…");
