@@ -408,7 +408,7 @@ async function generateOmniVideoAdmitted(opts: Parameters<typeof generateOmniVid
       const blocked =
         /input blocked|content_blocked|prohibited use|sensitive words|request blocked|safety violation/i.test(msg) ||
         // Stale Files API / interaction URIs often surface as generic not_found on submit.
-        (/not_found|requested entity was not found/i.test(msg) && (uploadedVideos.length > 0 || (opts.referenceImagePaths?.length ?? 0) > 0 || Boolean(opts.firstFramePath)));
+        /not_found|requested entity was not found/i.test(msg);
       if (!blocked) throw err;
 
       // Plate video / reference stills often trip Google's filter (reported as "prompt").
