@@ -406,35 +406,65 @@ async function generateOmniVideoAdmitted(opts: Parameters<typeof generateOmniVid
       const msg = err instanceof Error ? err.message : String(err);
       if (/timed out after|Cook cancelled/i.test(msg)) throw err;
       const blocked = /input blocked|content_blocked|prohibited use|sensitive words|request blocked|safety violation/i.test(msg);
-      if (!blocked || !uploadedVideos.length) throw err;
+      if (!blocked) throw err;
 
-      // Plate video often trips Google's filter (reported as "prompt"). Fall back to I2V.
-      opts.onStatus?.(
-        "Omni blocked plate-video submit — retrying image-to-video without the screen recording…",
-      );
-      const imageOnly: ContentPart[] = [];
-      // image_to_video allows at most 2 images (1 = animate still, 2 = interpolate).
+      // Plate video / reference stills often trip Google's filter (reported as "prompt").
+      // Prefer I2V from one still; last resort is a shortened text-only submit.
       const still =
         (opts.firstFramePath && fs.existsSync(opts.firstFramePath) && opts.firstFramePath) ||
         (opts.referenceImagePaths ?? []).find((p) => p && fs.existsSync(p));
-      if (!still) throw err;
-      recordPlatformNote(
-        `The generator refused the source footage. This clip was made from the still ${path.basename(still)} with the first ${
-          opts.brainOwnedPrompt ? 2000 : 600
-        } characters of the prompt.`,
-      );
-      imageOnly.push(await imagePart(ai, still, opts.onStatus, (n) => uploadedFileNames.push(n)));
-      imageOnly.push({
-        type: "text",
-        text: opts.brainOwnedPrompt
-          ? textPayload.slice(0, 2000)
-          : [
-              "Animate from the provided first-frame image. Match the interface shown in the still.",
-              `Target length ~${durationSec}s.`,
-              textPayload.slice(0, 600),
-            ].join("\n\n"),
-      });
-      interaction = await submit(imageOnly, "image_to_video", "Gemini Omni I2V fallback");
+
+      if (uploadedVideos.length || still) {
+        opts.onStatus?.(
+          uploadedVideos.length
+            ? "Omni blocked plate-video submit — retrying image-to-video without the screen recording…"
+            : "Omni blocked reference submit — retrying image-to-video from one still…",
+        );
+        if (!still) throw err;
+        recordPlatformNote(
+          uploadedVideos.length
+            ? `The generator refused the source footage. This clip was made from the still ${path.basename(still)} with the first ${
+                opts.brainOwnedPrompt ? 2000 : 600
+              } characters of the prompt.`
+            : `The generator refused the reference set. This clip was made from the still ${path.basename(still)} with a shortened prompt.`,
+        );
+        const imageOnly: ContentPart[] = [];
+        // image_to_video allows at most 2 images (1 = animate still, 2 = interpolate).
+        imageOnly.push(await imagePart(ai, still, opts.onStatus, (n) => uploadedFileNames.push(n)));
+        imageOnly.push({
+          type: "text",
+          text: opts.brainOwnedPrompt
+            ? textPayload.slice(0, 2000)
+            : [
+                "Animate from the provided first-frame image. Match the interface shown in the still.",
+                `Target length ~${durationSec}s.`,
+                textPayload.slice(0, 600),
+              ].join("\n\n"),
+        });
+        try {
+          interaction = await submit(imageOnly, "image_to_video", "Gemini Omni I2V fallback");
+        } catch (i2vErr) {
+          const i2vMsg = i2vErr instanceof Error ? i2vErr.message : String(i2vErr);
+          if (!/input blocked|content_blocked|prohibited use|sensitive words|request blocked|safety violation/i.test(i2vMsg)) {
+            throw i2vErr;
+          }
+          opts.onStatus?.("Omni I2V also blocked — retrying shortened text-only…");
+          recordPlatformNote("The generator also refused the still. This clip was made from a shortened text-only prompt.");
+          interaction = await submit(
+            [{ type: "text", text: textPayload.slice(0, 1200) }],
+            undefined,
+            "Gemini Omni text-only fallback",
+          );
+        }
+      } else {
+        opts.onStatus?.("Omni blocked text submit — retrying shortened text-only…");
+        recordPlatformNote("The generator refused the first prompt. This clip was made from a shortened text-only retry.");
+        interaction = await submit(
+          [{ type: "text", text: textPayload.slice(0, 1200) }],
+          undefined,
+          "Gemini Omni text-only fallback",
+        );
+      }
     }
 
     const status = String((interaction as { status?: string }).status ?? "");

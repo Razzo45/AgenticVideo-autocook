@@ -143,7 +143,13 @@ export async function sanitizeFinishedRun(runId: string): Promise<{ removed: str
   const run = await getRun(runId);
   // Failed/rejected cooks keep inputs AND compose_media slots so a supported retry
   // can reuse finished Omni clips instead of regenerating them.
-  const keepRetryStaging = run?.status === "failed" || run?.status === "rejected";
+  // Also keep them when status looks active but this sanitize was invoked from a
+  // failed job (zombie "generating" after a content-block) — never wipe reusable slots.
+  const keepRetryStaging =
+    run?.status === "failed" ||
+    run?.status === "rejected" ||
+    (typeof run?.error === "string" &&
+      /input blocked|content_blocked|prohibited|storage link .* expired/i.test(run.error));
   const { removed } = purgeRunStaging(runId, { keepInputs: keepRetryStaging, keepComposeMedia: keepRetryStaging });
   if (storageMode() === "s3") {
     // Same rule as the local purge, in one listing of the run.
