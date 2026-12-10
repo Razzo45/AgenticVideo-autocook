@@ -88,13 +88,17 @@ export function isAuditName(name: string): boolean {
 }
 
 /** Keep finals / small metadata; drop everything else under the run dir (local). */
-export function purgeRunStaging(runId: string, opts?: { keepInputs?: boolean }): { removed: string[] } {
+export function purgeRunStaging(
+  runId: string,
+  opts?: { keepInputs?: boolean; keepComposeMedia?: boolean },
+): { removed: string[] } {
   const dir = runDir(runId);
   const removed: string[] = [];
   if (!fs.existsSync(dir)) return { removed };
   for (const name of fs.readdirSync(dir)) {
     if (shouldKeepName(name)) continue;
     if (opts?.keepInputs && name === "inputs") continue;
+    if (opts?.keepComposeMedia && name === "compose_media") continue;
     const abs = path.join(dir, name);
     try {
       fs.rmSync(abs, { recursive: true, force: true });
@@ -105,6 +109,7 @@ export function purgeRunStaging(runId: string, opts?: { keepInputs?: boolean }):
   }
   for (const name of STAGING_NAMES) {
     if (opts?.keepInputs && name === "inputs") continue;
+    if (opts?.keepComposeMedia && name === "compose_media") continue;
     const abs = path.join(dir, name);
     if (fs.existsSync(abs)) {
       try {
@@ -136,13 +141,23 @@ export function purgeRunStaging(runId: string, opts?: { keepInputs?: boolean }):
  */
 export async function sanitizeFinishedRun(runId: string): Promise<{ removed: string[] }> {
   const run = await getRun(runId);
-  const keepInputs = run?.status === "failed" || run?.status === "rejected";
-  const { removed } = purgeRunStaging(runId, { keepInputs });
+  // Failed/rejected cooks keep inputs AND compose_media slots so a supported retry
+  // can reuse finished Omni clips instead of regenerating them.
+  // Also keep them when status looks active but this sanitize was invoked from a
+  // failed job (zombie "generating" after a content-block) — never wipe reusable slots.
+  const keepRetryStaging =
+    run?.status === "failed" ||
+    run?.status === "rejected" ||
+    (typeof run?.error === "string" &&
+      /input blocked|content_blocked|prohibited|storage link .* expired/i.test(run.error));
+  const { removed } = purgeRunStaging(runId, { keepInputs: keepRetryStaging, keepComposeMedia: keepRetryStaging });
   if (storageMode() === "s3") {
     // Same rule as the local purge, in one listing of the run.
     const purged = await deleteRunObjectsExcept(
       runId,
-      (name) => shouldKeepName(name) || (keepInputs && name === "inputs"),
+      (name) =>
+        shouldKeepName(name) ||
+        (keepRetryStaging && (name === "inputs" || name === "compose_media")),
     );
     if (purged && !removed.length) removed.push("(bucket)");
   }

@@ -905,15 +905,30 @@ export async function executeMediaTool(
     ctx.onStatus?.(toolStatus(ctx, `generate_video (${id}, ${duration}s)…`));
     const absPath = path.join(ctx.stagingDir, filename);
     fs.mkdirSync(path.dirname(absPath), { recursive: true });
-    await generateOmniVideo({
-      prompt,
-      outPath: absPath,
-      duration,
-      aspectRatio: aspect,
-      brainOwnedPrompt: true,
-      referenceImagePaths: (await asGeneratorPictures(namedRefs(args, ctx), ctx.stagingDir)).map((pic) => pic.path),
-      onStatus: ctx.onStatus,
-    });
+    // Retry recovery: reuse a finished slot (local or bucket) instead of re-billing Omni.
+    const usableExisting = async (): Promise<boolean> => {
+      if (fs.existsSync(absPath) && fs.statSync(absPath).size > 50_000) return true;
+      try {
+        const { ensureAbsRunFile } = await import("../pipeline/storage");
+        await ensureAbsRunFile(absPath);
+      } catch {
+        return false;
+      }
+      return fs.existsSync(absPath) && fs.statSync(absPath).size > 50_000;
+    };
+    if (!(await usableExisting())) {
+      await generateOmniVideo({
+        prompt,
+        outPath: absPath,
+        duration,
+        aspectRatio: aspect,
+        brainOwnedPrompt: true,
+        referenceImagePaths: (await asGeneratorPictures(namedRefs(args, ctx), ctx.stagingDir)).map((pic) => pic.path),
+        onStatus: ctx.onStatus,
+      });
+    } else {
+      ctx.onStatus?.(toolStatus(ctx, `generate_video (${id}) reused existing clip…`));
+    }
     remember(ctx, {
       id,
       format: "mp4",
