@@ -23,6 +23,7 @@ import type { BrainLabel } from "../pipeline/brainChoice";
 import { probeFile, type Probe } from "../pipeline/stitch";
 import { isStagedMarkupNote } from "../pipeline/stagedMarkup";
 import { encodeBudgetMs, x264DeliveryArgs } from "../pipeline/videoEncode";
+import { recordPlatformNote } from "../pipeline/platformNotes";
 
 const execFileAsync = promisify(execFile);
 
@@ -584,16 +585,33 @@ export function clipSpan(opts: {
   if (end != null && duration != null && Math.abs(end - start - duration) > 0.05) {
     throw new Error("end_sec and duration_sec name different lengths");
   }
-  const length = duration != null ? duration : end != null ? end - start : null;
+  let length = duration != null ? duration : end != null ? end - start : null;
+  let startClamped = start;
   const source = opts.sourceDuration;
   if (source != null && Number.isFinite(source) && source > 0) {
-    if (start >= source - 0.01) throw new Error("start_sec is past the end of the file");
-    if (length != null && start + length > source + 0.05) throw new Error("the cut runs past the end of the file");
-    if (start <= 0.01 && (length == null || length >= source - 0.05)) return null;
-  } else if (start <= 0 && length == null) {
+    // Brain replies sometimes name a start past the probed duration (e.g. a
+    // full-bleed end-card clip). Soft-clamp into the file instead of failing the cook.
+    if (startClamped >= source - 0.01) {
+      const want = length != null && length > 0 ? Math.min(length, source) : Math.min(1, source);
+      const next = Math.max(0, source - want);
+      recordPlatformNote(
+        `start_sec ${startClamped} was past the ${source.toFixed(2)}s source; the cut starts at ${next.toFixed(2)}s instead.`,
+      );
+      startClamped = next;
+    }
+    if (length != null && startClamped + length > source + 0.05) {
+      const nextLen = Math.max(0.05, source - startClamped);
+      recordPlatformNote(
+        `The cut ran past the ${source.toFixed(2)}s source; its length was shortened to ${nextLen.toFixed(2)}s.`,
+      );
+      length = nextLen;
+    }
+    if (startClamped <= 0.01 && (length == null || length >= source - 0.05)) return null;
+    return { start: startClamped, length };
+  } else if (startClamped <= 0 && length == null) {
     return null;
   }
-  return { start, length };
+  return { start: startClamped, length };
 }
 const PROBE_TIMEOUT_MS = 30_000;
 
@@ -905,15 +923,30 @@ export async function executeMediaTool(
     ctx.onStatus?.(toolStatus(ctx, `generate_video (${id}, ${duration}s)…`));
     const absPath = path.join(ctx.stagingDir, filename);
     fs.mkdirSync(path.dirname(absPath), { recursive: true });
-    await generateOmniVideo({
-      prompt,
-      outPath: absPath,
-      duration,
-      aspectRatio: aspect,
-      brainOwnedPrompt: true,
-      referenceImagePaths: (await asGeneratorPictures(namedRefs(args, ctx), ctx.stagingDir)).map((pic) => pic.path),
-      onStatus: ctx.onStatus,
-    });
+    // Retry recovery: reuse a finished slot (local or bucket) instead of re-billing Omni.
+    const usableExisting = async (): Promise<boolean> => {
+      if (fs.existsSync(absPath) && fs.statSync(absPath).size > 50_000) return true;
+      try {
+        const { ensureAbsRunFile } = await import("../pipeline/storage");
+        await ensureAbsRunFile(absPath);
+      } catch {
+        return false;
+      }
+      return fs.existsSync(absPath) && fs.statSync(absPath).size > 50_000;
+    };
+    if (!(await usableExisting())) {
+      await generateOmniVideo({
+        prompt,
+        outPath: absPath,
+        duration,
+        aspectRatio: aspect,
+        brainOwnedPrompt: true,
+        referenceImagePaths: (await asGeneratorPictures(namedRefs(args, ctx), ctx.stagingDir)).map((pic) => pic.path),
+        onStatus: ctx.onStatus,
+      });
+    } else {
+      ctx.onStatus?.(toolStatus(ctx, `generate_video (${id}) reused existing clip…`));
+    }
     remember(ctx, {
       id,
       format: "mp4",

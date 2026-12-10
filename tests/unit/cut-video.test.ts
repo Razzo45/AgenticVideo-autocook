@@ -22,8 +22,10 @@ describe("a clip span is only what the reply named", () => {
     assert.deepEqual(clipSpan({ startSec: 4, endSec: 9 }), { start: 4, length: 5 });
     assert.deepEqual(clipSpan({ startSec: 4, durationSec: 5 }), { start: 4, length: 5 });
     assert.throws(() => clipSpan({ startSec: 4, endSec: 9, durationSec: 2 }), /different lengths/);
-    assert.throws(() => clipSpan({ startSec: 20, sourceDuration: 12 }), /past the end/);
-    assert.throws(() => clipSpan({ startSec: 10, durationSec: 5, sourceDuration: 12 }), /past the end/);
+    // Past-end starts clamp into the file (brain end-card spans often overshoot the probe).
+    assert.deepEqual(clipSpan({ startSec: 20, sourceDuration: 12 }), { start: 11, length: null });
+    assert.deepEqual(clipSpan({ startSec: 20, durationSec: 3, sourceDuration: 12 }), { start: 9, length: 3 });
+    assert.deepEqual(clipSpan({ startSec: 10, durationSec: 5, sourceDuration: 12 }), { start: 10, length: 2 });
   });
 
   it("a reply can name the span, and the cut is that span", async () => {
