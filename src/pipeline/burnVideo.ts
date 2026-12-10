@@ -47,7 +47,8 @@ export async function burnOntoFootage(opts: {
   if (!(frameW > 0 && frameH > 0) || !(duration > 0)) {
     throw new Error(`${opts.filename}: the footage has no picture to burn onto`);
   }
-  const dir = path.join(path.dirname(opts.dest), "burns");
+  // Per-deliverable burn scratch — parallel builds must not share seg-*.png paths.
+  const dir = path.join(path.dirname(opts.dest), "burns", path.basename(opts.dest, path.extname(opts.dest)) || "burn");
   fs.mkdirSync(dir, { recursive: true });
   const layers: Array<{ png: string; x: number; y: number; w: number; h: number; start: number; end: number }> = [];
   for (let index = 0; index < opts.burns.length; index++) {
